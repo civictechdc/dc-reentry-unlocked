@@ -1,5 +1,5 @@
 schema: spec-driven
 created: 2026-11-08
-goal: Diagnose the compose API restart observed under e2e matrix load and fix
-  the root cause the test-helper retry now masks
-skip_specs: true
+goal: Settle with direct CI evidence whether the Compose API restarts under
+  e2e matrix load, record the evidence-backed cause of the cited failure,
+  and keep API restart and OOM evidence visible in every matrix run

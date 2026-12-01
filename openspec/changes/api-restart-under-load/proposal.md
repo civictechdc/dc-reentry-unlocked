@@ -2,48 +2,76 @@
 
 ## Why
 
-One CI run of the repair branch (PR-check run 42535220837) had the e2e
-card helper's direct `/units` fetch fail twice inside a ~6s window
-("the units endpoint answers for the card helper" — both the initial
-attempt and the retry), while the rest of the run's hundreds of API
-round-trips were fine. The signature is consistent with the compose
-API container restarting mid-run under matrix load (4 browser projects
-in parallel; the API carries a 512m mem ceiling and serves the full
-frozen dataset from memory).
+One CI run of the repair branch (PR-check run 42535220837, head `e503944`,
+2026-11-08) failed the desktop-chromium leg of `map-dismissal.spec.ts`'s
+pin-label test twice: the first attempt on the card helper's direct
+`/units` fetch (`threeDistinctPinCards` — `response.ok()` was false),
+then Playwright's single retry, about 21 s later, on the boot-time
+results wait (`expectResultsLoaded` timed out after 20 s with no
+`.unit-list article`). The job recorded Compose state only at boot —
+no restart count, no API response status — so the log does not say
+what made `/units` non-OK.
 
-The CI repair landed a bounded retry in the helper
-(`threeDistinctPinCards`), which rides out such windows — but that
-masks the root cause rather than fixing it. A restart landing inside
-any other test's fetch window would still flake that leg, and an API
-that restarts under load in CI is worth understanding before the
-deployment pipeline work builds on the same image.
+No API container restart has been observed. Both failures are of the
+class CI later reproduced under the API's default rate limit — direct
+helper `/units` requests answering non-OK, pages whose results never
+load — and the cited run predates the fix that raises the limit for
+the Compose e2e matrix (`2b48ca1`, 2026-11-24): at `e503944` the
+Compose API ran at the default 100 requests per minute while the BDD
+and spec suites shared one boot. Under that default, head `cd38b9f`
+later failed 15 tests with 13 flaky, direct helper `/units` requests
+included; no run since the limit was raised has shown a direct-helper
+failure. Rate-limit exhaustion is therefore the leading explanation
+for the cited run; a restart under matrix load remains an unconfirmed
+hypothesis.
+
+The CI repair (`214c539`) added a bounded retry to the helper on that
+restart premise. It has never been shown to ride out a restart, and it
+is no substitute for an answer: the deployment lane builds on the same
+image and waits on this change, so whether the API restarts under load
+needs direct evidence before that work starts.
 
 ## What Changes
 
-- Reproduce sustained matrix-like load against the compose API and
-  confirm or rule out the restart hypothesis (compose logs/events,
-  memory profile of the fastify dataset serving)
-- Fix the root cause if confirmed (memory ceiling, GC churn under
-  response bursts, healthcheck/restart policy) or document the true
-  cause if different
-- Add just enough observability that a future restart is visible in
-  the CI log rather than inferable from test failures
-- Revisit the helper retry once the cause is fixed: keep it only if
-  restarts remain an accepted operating condition
+- Classify the cited failure by error class before reproducing
+  anything else — a rate-limit rejection versus a connection-level
+  failure — by capturing the API's response status and logs under
+  matrix-like load
+- Confirm or rule out the restart hypothesis with direct evidence
+  (Compose state, restart count and OOM status, memory profile of the
+  fastify dataset serving under sustained load). Fix the root cause if
+  a restart is confirmed (memory ceiling, GC churn under response
+  bursts, healthcheck/restart policy) or record the evidence-backed
+  cause if it is not
+- Add just enough observability that a future restart or rate-limit
+  rejection is visible in the CI log rather than inferable from test
+  failures — and a restart, an out-of-memory kill, or a rate-limit
+  rejection fails the job
+- Remove the helper retry: a job that fails on any API restart leaves
+  no operating condition in which a retry is acceptable, and it is no
+  substitute for a fixed cause (the deployment lane rejects shipping on
+  retries as a stopgap)
 
 ## Capabilities
 
 ### New Capabilities
 
-(none — CI-infra reliability; `skip_specs` until planned)
+- `compose-e2e-matrix`: the Compose-booted e2e matrix as a contract —
+  the job records API container restart and OOM evidence, a failed
+  direct API fetch names its error class, the matrix's rate-limit
+  budget holds, and the API stays up under matrix load
 
 ### Modified Capabilities
+
+(none — no existing capability's requirements change)
 
 ## Impact
 
 - **Code:** `apps/api` (serving/memory posture), `compose.yaml`
-  (limits/healthcheck), possibly the e2e helper — no API contract
-  changes
-- **Sequencing:** small investigation-first change; slots before or
-  alongside `deployment-pipeline-planning`, which inherits whatever
-  serving posture this settles
+  (limits/healthcheck), `.github/workflows/pr.yml` and `full.yml`
+  (Compose diagnostics in the e2e job), possibly the e2e helper and
+  `docs/runbook.md` — no API contract changes
+- **Sequencing:** lands before `deployment-internal-lane`, whose
+  implementation and first deploy wait for this change and
+  `static-asset-headers` (its design D19) and which inherits the
+  Compose and image baseline this settles
