@@ -39,7 +39,7 @@ For each hosted run, record run/job IDs and the actual revision from
   or dependencies. Test the log formatter with hostile strings: only
   allowlisted fields survive, escaped as data, with no workflow commands
   or raw sensitive values.
-- [ ] 1.3 Human-gated: On the reviewed workflow revision, dispatch
+- [x] 1.3 Human-gated: On the reviewed workflow revision, dispatch
   `gh workflow run full.yml --ref <implementation-branch> -f compose-mode=finalizer-self-test`.
   Read its
   job log with `gh run view --job <id> --log` and check the hosted job
