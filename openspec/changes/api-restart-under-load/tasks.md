@@ -46,7 +46,7 @@ For each hosted run, record run/job IDs and the actual revision from
   conclusion. Pass only if fixed restart evidence and `UNSTABLE` appear,
   the job fails, and no Docker workload or sibling job runs. Exclude
   this fixture run from acceptance.
-- [ ] 1.4 Human-gated: Read a passing PR matrix job and a PR matrix job
+- [x] 1.4 Human-gated: Read a passing PR matrix job and a PR matrix job
   with a naturally failing test after Compose boot, using
   `gh run view --job <id> --log`. If no such failure occurs, authorize
   the orchestrator to push a reviewed, temporary test assertion failure
