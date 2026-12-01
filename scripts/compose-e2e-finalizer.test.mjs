@@ -463,6 +463,39 @@ describe("finalize verdicts", () => {
     assertContractShape(res.lines);
   });
 
+  test("counts and timelines suffixed health transitions from the spool and the replay", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    // Docker emits health transitions with a status suffix after the bare
+    // action ("health_status: healthy"); the spool and the replay both carry
+    // them, and dedup must collapse the overlap to one per transition.
+    const spoolEvents =
+      eventLine("start", ID_A, 1000) +
+      eventLine("health_status: healthy", ID_A, 2000) +
+      eventLine("health_status: unhealthy", ID_A, 3000);
+    writeFileSync(path.join(dir, "events.ndjson"), spoolEvents);
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(
+      log,
+      cleanRoutes({ logsStdout: cleanLogsStdout(), eventsStdout: spoolEvents }),
+    );
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(0);
+    expect(verdictValue(res.lines)).toBe("PASS");
+    const countLine = res.lines.find((l) => l.startsWith(PREFIX + "event-count "));
+    expect(countLine).toBeDefined();
+    expect(countLine).toContain('health_status="2"');
+    const healthActions = res.lines
+      .filter((l) => l.startsWith(PREFIX + "event "))
+      .map((l) => l.match(/action="([^"]+)"/)?.[1])
+      .filter((a) => a?.startsWith("health_status"));
+    expect(healthActions).toEqual(["health_status: healthy", "health_status: unhealthy"]);
+    assertContractShape(res.lines);
+  });
+
   test("fails unstable when the boot checkpoint already counted a restart", async () => {
     const dir = tmpDir();
     writeRecordFile(dir, baseRecord({ boot: { ...baseRecord().boot, restartCount: 1 } }));

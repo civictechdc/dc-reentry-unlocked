@@ -86,6 +86,11 @@ const FULL_ID_PATTERN = /^[0-9a-f]{64}$/;
 const SERVICE_PATTERN = /^[a-z0-9][a-z0-9_-]*$/;
 const ISO_UTC_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$/;
 const LIFECYCLE_ACTIONS = new Set(["oom", "die", "start", "restart", "health_status"]);
+// Docker emits health transitions with a status suffix after the bare action
+// ("health_status: healthy"), so any string starting with the prefix counts.
+const isLifecycleAction = (action) =>
+  typeof action === "string" &&
+  (LIFECYCLE_ACTIONS.has(action) || action.startsWith("health_status"));
 const BLOCKING_ACTIONS = new Set(["oom", "die", "start", "restart"]);
 const PINO_LEVELS = { 10: "trace", 20: "debug", 30: "info", 40: "warn", 50: "error", 60: "fatal" };
 const SAFE_METHODS = new Set([
@@ -1069,7 +1074,7 @@ function collectLifecycleEvents(evidence, knownIds) {
     const id = raw?.Actor?.ID;
     if (!isFullId(id) || !knownIds.includes(id)) continue;
     const action = raw.Action;
-    if (typeof action !== "string" || !LIFECYCLE_ACTIONS.has(action)) continue;
+    if (typeof action !== "string" || !isLifecycleAction(action)) continue;
     const timeNano = typeof raw.timeNano === "number" ? raw.timeNano : Number(raw.time);
     const parsedExit = Number.parseInt(raw.Actor?.Attributes?.exitCode, 10);
     const key = `${timeNano}|${action}|${id}`;
@@ -1106,7 +1111,12 @@ function emitEvents(out, evidence, knownIds) {
   }).length;
   out.emit("events-unknown-id-count", `count=${q(String(unknownIdCount))}`);
   const { events, evidenceEvents } = collectLifecycleEvents(evidence, knownIds);
-  const count = (action) => events.filter((ev) => ev.action === action).length;
+  // health transitions keep their suffixed action text, so the health count
+  // matches on the prefix the bare name shares with every suffixed variant
+  const count = (action) =>
+    events.filter((ev) =>
+      action === "health_status" ? ev.action.startsWith(action) : ev.action === action,
+    ).length;
   out.emit(
     "event-count",
     `oom=${q(String(count("oom")))}`,
