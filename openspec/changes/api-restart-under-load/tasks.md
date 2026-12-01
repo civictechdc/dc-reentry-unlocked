@@ -18,7 +18,7 @@ For each hosted run, record run/job IDs and the actual revision from
 
 ## 1. Diagnostics and stability gate
 
-- [ ] 1.1 Add the shared finalizer and Compose observation setup (D1–D3).
+- [x] 1.1 Add the shared finalizer and Compose observation setup (D1–D3).
   Bind evidence to the job's project and API container; log the boot
   checkpoint, bounded lifecycle events, API logs and final Compose/inspect
   facts before removal, including the three required facts after a test
@@ -28,7 +28,7 @@ For each hosted run, record run/job IDs and the actual revision from
   OOM, changed or missing ID, unavailable Docker, no boot attempt, prior
   test failure and a failing abnormal final state without false restart/OOM
   attribution. Log incomplete evidence without claiming stability.
-- [ ] 1.2 Wire `pr.yml` and `full.yml` to the shared finalizer and add
+- [x] 1.2 Wire `pr.yml` and `full.yml` to the shared finalizer and add
   Full's manual `finalizer-self-test` fixture path (D2, D3, D9).
   Verify: `pnpm test` checks the declared YAML wiring, not hosted exit
   propagation: both call sites select bounded step-level finalization
