@@ -12,7 +12,9 @@
 #   (--use-gl=angle --use-angle=swiftshader) so the MapLibre WebGL2 canvas
 #   renders on runner hosts; WebKit sets the mesa software-GL env, and
 #   Firefox runs headed under Xvfb (headless Firefox on Linux has no WebGL2
-#   path).
+#   path). A repo-owned finalizer records the boot, then always runs one
+#   last step that prints API restart/OOM evidence and fails the job on
+#   any restart, OOM kill or inconclusive evidence before tearing down.
 # - commitlint is the single engine for PR title + PR commit range
 #   (official commitlint CI pattern); e2e artifacts upload on failure only.
 
@@ -170,10 +172,21 @@ jobs:
       - name: Install Playwright browsers + system deps
         run: pnpm -C apps/web exec playwright install --with-deps chromium firefox webkit
 
+      - name: Record Compose observation start
+        # binds the job identity, the Compose project and the observation
+        # start time, and starts the bounded docker events capture the
+        # finalize step closes
+        run: node scripts/compose-e2e-finalizer.mjs setup
+
+      # The finalizer marks the boot attempt and records the compose exit
+      # code before propagating it, so a failed boot is still attributable.
       - name: Boot API + web with Docker Compose
+        run: node scripts/compose-e2e-finalizer.mjs up
+
+      - name: Show Compose services and boot checkpoint
         run: |
-          docker compose up -d --wait --wait-timeout 240
           docker compose ps
+          node scripts/compose-e2e-finalizer.mjs checkpoint
 
       # Firefox runs headed under this X server: headless Firefox on Linux
       # refuses every WebGL2 context ("AllowWebgl2:false restricts context
@@ -189,6 +202,20 @@ jobs:
       - name: Spec suite across the browser matrix
         run: xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" pnpm -C apps/web e2e:ci
 
+      - name: Finalize Compose
+        # Evidence before removal: always runs, even after a failed earlier
+        # step. The finalizer prints collected lifecycle evidence (final
+        # compose ps, inspect facts, container events, API logs), computes
+        # the fail-closed stability verdict, then tears the stack down last
+        # and reports cleanup separately. Its nonzero exits for UNSTABLE or
+        # INCONCLUSIVE keep the job red on top of any earlier failure.
+        # The mode is a fixed literal so an inherited COMPOSE_E2E_MODE can
+        # never select the self-test fixture on a PR run.
+        if: always()
+        env:
+          COMPOSE_E2E_MODE: matrix
+        run: node scripts/compose-e2e-finalizer.mjs finalize
+
       - name: Upload Playwright report on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -197,7 +224,3 @@ jobs:
           path: apps/web/playwright-report
           if-no-files-found: ignore
           retention-days: 14
-
-      - name: Tear down Compose
-        if: always()
-        run: docker compose down -v --remove-orphans

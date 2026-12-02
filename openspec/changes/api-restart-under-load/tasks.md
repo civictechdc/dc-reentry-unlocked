@@ -18,7 +18,7 @@ For each hosted run, record run/job IDs and the actual revision from
 
 ## 1. Diagnostics and stability gate
 
-- [ ] 1.1 Add the shared finalizer and Compose observation setup (D1–D3).
+- [x] 1.1 Add the shared finalizer and Compose observation setup (D1–D3).
   Bind evidence to the job's project and API container; log the boot
   checkpoint, bounded lifecycle events, API logs and final Compose/inspect
   facts before removal, including the three required facts after a test
@@ -28,7 +28,7 @@ For each hosted run, record run/job IDs and the actual revision from
   OOM, changed or missing ID, unavailable Docker, no boot attempt, prior
   test failure and a failing abnormal final state without false restart/OOM
   attribution. Log incomplete evidence without claiming stability.
-- [ ] 1.2 Wire `pr.yml` and `full.yml` to the shared finalizer and add
+- [x] 1.2 Wire `pr.yml` and `full.yml` to the shared finalizer and add
   Full's manual `finalizer-self-test` fixture path (D2, D3, D9).
   Verify: `pnpm test` checks the declared YAML wiring, not hosted exit
   propagation: both call sites select bounded step-level finalization
@@ -39,14 +39,14 @@ For each hosted run, record run/job IDs and the actual revision from
   or dependencies. Test the log formatter with hostile strings: only
   allowlisted fields survive, escaped as data, with no workflow commands
   or raw sensitive values.
-- [ ] 1.3 Human-gated: On the reviewed workflow revision, dispatch
+- [x] 1.3 Human-gated: On the reviewed workflow revision, dispatch
   `gh workflow run full.yml --ref <implementation-branch> -f compose-mode=finalizer-self-test`.
   Read its
   job log with `gh run view --job <id> --log` and check the hosted job
   conclusion. Pass only if fixed restart evidence and `UNSTABLE` appear,
   the job fails, and no Docker workload or sibling job runs. Exclude
   this fixture run from acceptance.
-- [ ] 1.4 Human-gated: Read a passing PR matrix job and a PR matrix job
+- [x] 1.4 Human-gated: Read a passing PR matrix job and a PR matrix job
   with a naturally failing test after Compose boot, using
   `gh run view --job <id> --log`. If no such failure occurs, authorize
   the orchestrator to push a reviewed, temporary test assertion failure
