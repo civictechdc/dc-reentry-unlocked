@@ -1,5 +1,6 @@
 import { expect, type Page } from "@playwright/test";
 import { CARD_FOCUS_ZOOM } from "../../src/lib/map/map-config.ts";
+import { directApiFetch } from "../helpers/direct-fetch.ts";
 
 /** Readiness window for the flyTo landing, shared by the map specs. */
 export const FOCUS_WAIT = { timeout: 20_000 };
@@ -24,8 +25,7 @@ export async function unitBehindFirstCard(page: Page): Promise<CameraUnit> {
   const labelledby = await article.getAttribute("aria-labelledby");
   expect(labelledby, "card heading anchor embeds the unit id").toContain("card-title-");
   const unitId = labelledby!.replace(/^card-title-/, "");
-  const response = await page.request.get(`${API_BASE}/units`);
-  expect(response.ok(), "the units endpoint answers for the camera helper").toBeTruthy();
+  const response = await directApiFetch(page.request, `${API_BASE}/units`, "camera helper");
   const { units } = (await response.json()) as { units: CameraUnit[] };
   const unit = units.find((candidate) => candidate.id === unitId);
   expect(unit, "the selected card's unit is in the served result set").toBeTruthy();

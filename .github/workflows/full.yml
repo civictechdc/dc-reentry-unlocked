@@ -11,9 +11,10 @@
 #   (thresholds.break: null) — scores are observations, not gates, until a
 #   deliberate review lands on numbers.
 #
-# compose-mode: "matrix" (default) runs everything; "finalizer-self-test"
-# runs only the compose job's finalize step, with fixed restart evidence
-# and no Docker, and must conclude as failure. Unknown values are rejected.
+# compose-mode: "matrix" (default) runs everything; "default-budget" is a diagnostic-only run
+# at the application's default rate limit and never counts as acceptance; "finalizer-self-test"
+# runs only the compose job's finalize step, with fixed restart evidence and no Docker, and must
+# conclude as failure. Unknown values are rejected.
 
 name: Full suite (manual)
 
@@ -21,11 +22,12 @@ on:
   workflow_dispatch:
     inputs:
       compose-mode:
-        description: "matrix runs the normal Compose e2e; finalizer-self-test exercises the finalize step with fixed restart evidence and no Docker"
+        description: "matrix runs the normal Compose e2e; default-budget is a diagnostic run at the application's default rate-limit budget, reported but never enforced and never acceptance; finalizer-self-test exercises the finalize step with fixed restart evidence and no Docker"
         type: choice
         default: matrix
         options:
           - matrix
+          - default-budget
           - finalizer-self-test
 
 permissions:
@@ -52,10 +54,16 @@ jobs:
 
       - name: Validate compose-mode input
         # Fixed message only; the raw value is never echoed.
-        if: github.event.inputs.compose-mode != '' && github.event.inputs.compose-mode != 'matrix' && github.event.inputs.compose-mode != 'finalizer-self-test'
+        if: github.event.inputs.compose-mode != '' && github.event.inputs.compose-mode != 'matrix' && github.event.inputs.compose-mode != 'finalizer-self-test' && github.event.inputs.compose-mode != 'default-budget'
         run: |
-          echo "compose-mode must be one of: matrix, finalizer-self-test"
+          echo "compose-mode must be one of: matrix, finalizer-self-test, default-budget"
           exit 1
+
+      - name: Announce the diagnostic budget mode
+        # Fixed line only; the raw input value is never interpolated.
+        if: github.event.inputs.compose-mode == 'default-budget'
+        run: |
+          echo "Diagnostic run: compose-mode=default-budget boots Compose at exactly 100 requests per 60 s; its rate-limit counts are reported, not enforced, and the run never counts as acceptance."
 
       - name: Install pnpm + Node.js (pinned via package.json packageManager)
         uses: pnpm/setup@fa36a5ef7dcdefc3a7cb25655c122e00cf6e636e # v3.1.2
@@ -82,16 +90,21 @@ jobs:
       - name: Record Compose observation start
         # Records job, project and observation start; starts the event capture
         # the finalize step closes.
-        if: github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == ''
+        if: github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == '' || github.event.inputs.compose-mode == 'default-budget'
         run: node scripts/compose-e2e-finalizer.mjs setup
 
       # Marks the boot attempt and propagates compose's exit code.
       - name: Boot API + web with Docker Compose
-        if: github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == ''
+        # Consulted by the spec step's condition.
+        id: boot
+        if: github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == '' || github.event.inputs.compose-mode == 'default-budget'
+        env:
+          # Diagnostic boots at the application default budget; the 60 s window is not overridden.
+          API_RATE_LIMIT_MAX: ${{ github.event.inputs.compose-mode == 'default-budget' && '100' || '100000' }}
         run: node scripts/compose-e2e-finalizer.mjs up
 
       - name: Show Compose services and boot checkpoint
-        if: github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == ''
+        if: github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == '' || github.event.inputs.compose-mode == 'default-budget'
         run: |
           docker compose ps
           node scripts/compose-e2e-finalizer.mjs checkpoint
@@ -104,13 +117,16 @@ jobs:
       # works. xvfb ships preinstalled on ubuntu-24.04 runners; the
       # playwright CI configs flip only the firefox project to headed, and
       # only on Linux CI. Chromium/WebKit stay headless and ignore DISPLAY.
+      # The wrapper records each suite's request window and propagates its exit unchanged.
       - name: BDD golden paths (generated from Gherkin features)
-        if: github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == ''
-        run: xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" pnpm -C apps/web e2e:bdd:ci
+        if: github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == '' || github.event.inputs.compose-mode == 'default-budget'
+        run: node scripts/compose-e2e-finalizer.mjs workload --name bdd -- xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" pnpm -C apps/web e2e:bdd:ci
 
       - name: Spec suite across the browser matrix
-        if: github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == ''
-        run: xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" pnpm -C apps/web e2e:ci
+        # Only the diagnostic mode runs the spec suite after a BDD failure,
+        # behind a successful, uncancelled boot; the failed BDD step still fails the job.
+        if: (github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == '') && success() || (github.event.inputs.compose-mode == 'default-budget' && steps.boot.outcome == 'success' && !cancelled())
+        run: node scripts/compose-e2e-finalizer.mjs workload --name spec -- xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" pnpm -C apps/web e2e:ci
 
       - name: Finalize Compose
         # Always runs: prints lifecycle evidence and the fail-closed stability
@@ -123,7 +139,7 @@ jobs:
         run: node scripts/compose-e2e-finalizer.mjs finalize
 
       - name: Upload Playwright report on failure
-        if: failure() && (github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == '')
+        if: failure() && (github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == '' || github.event.inputs.compose-mode == 'default-budget')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: playwright-report
@@ -133,7 +149,7 @@ jobs:
 
   audit:
     name: pnpm audit (dependency vulnerabilities)
-    # Skipped for finalizer-self-test.
+    # Skipped unless matrix.
     if: github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -158,7 +174,7 @@ jobs:
 
   determinism:
     name: Datagen + model-doc determinism (frozen diffs)
-    # Skipped for finalizer-self-test.
+    # Skipped unless matrix.
     if: github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -210,7 +226,7 @@ jobs:
 
   mutation:
     name: StrykerJS mutation (report-only)
-    # Skipped for finalizer-self-test.
+    # Skipped unless matrix.
     if: github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 120
