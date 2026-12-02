@@ -11,11 +11,9 @@
 #   (thresholds.break: null) — scores are observations, not gates, until a
 #   deliberate review lands on numbers.
 #
-# compose-mode: "matrix" (default) runs everything; "default-budget" is a
-# diagnostic-only run of the compose job at the application's default rate
-# limit (100 requests per 60 s, counts reported but never enforced) and
-# never counts as acceptance; "finalizer-self-test" runs only the compose
-# job's finalize step, with fixed restart evidence and no Docker, and must
+# compose-mode: "matrix" (default) runs everything; "default-budget" is a diagnostic-only run
+# at the application's default rate limit and never counts as acceptance; "finalizer-self-test"
+# runs only the compose job's finalize step, with fixed restart evidence and no Docker, and must
 # conclude as failure. Unknown values are rejected.
 
 name: Full suite (manual)
@@ -97,14 +95,11 @@ jobs:
 
       # Marks the boot attempt and propagates compose's exit code.
       - name: Boot API + web with Docker Compose
-        # id consulted by the spec step: the diagnostic mode runs the spec
-        # suite after a BDD failure only when this boot succeeded.
+        # Consulted by the spec step's condition.
         id: boot
         if: github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == '' || github.event.inputs.compose-mode == 'default-budget'
         env:
-          # fixed two-literal mapping: the diagnostic mode boots at exactly
-          # 100 requests per 60 s (the 60 s window stays the application
-          # default); every other mode keeps the raised suite budget below
+          # Diagnostic boots at the application default budget; the 60 s window is not overridden.
           API_RATE_LIMIT_MAX: ${{ github.event.inputs.compose-mode == 'default-budget' && '100' || '100000' }}
         run: node scripts/compose-e2e-finalizer.mjs up
 
@@ -122,19 +117,14 @@ jobs:
       # works. xvfb ships preinstalled on ubuntu-24.04 runners; the
       # playwright CI configs flip only the firefox project to headed, and
       # only on Linux CI. Chromium/WebKit stay headless and ignore DISPLAY.
-      # The workload wrapper brackets each suite with UTC window markers,
-      # propagates the suite exit unchanged, and points the e2e helpers at
-      # the job-local failure spool the finalize step's budget gate reads.
+      # The wrapper records each suite's request window and propagates its exit unchanged.
       - name: BDD golden paths (generated from Gherkin features)
         if: github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == '' || github.event.inputs.compose-mode == 'default-budget'
         run: node scripts/compose-e2e-finalizer.mjs workload --name bdd -- xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" pnpm -C apps/web e2e:bdd:ci
 
       - name: Spec suite across the browser matrix
-        # The fixture mode never runs the suites (no Compose boot exists
-        # there); matrix and the default run only when nothing earlier
-        # failed, and the diagnostic mode keeps collecting spec evidence
-        # after a BDD failure, only behind a successful boot and an
-        # uncancelled run. A failed BDD step still fails the job.
+        # Only the diagnostic mode runs the spec suite after a BDD failure,
+        # behind a successful, uncancelled boot; the failed BDD step still fails the job.
         if: (github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == '') && success() || (github.event.inputs.compose-mode == 'default-budget' && steps.boot.outcome == 'success' && !cancelled())
         run: node scripts/compose-e2e-finalizer.mjs workload --name spec -- xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" pnpm -C apps/web e2e:ci
 

@@ -20,17 +20,14 @@
  *              an overflow marker, exits at its `--until` expiry, and polls
  *              for the stop file, killing its child and recording the final
  *              status (`started | stopped | expired | overflow | failed`).
- * - workload:  runs one e2e suite under a recorded UTC window. Everything
+ * - workload:  runs one e2e suite under a recorded UTC window: everything
  *              after `--` is the child argv, run verbatim with inherited
- *              stdio and no deadline. The window start is recorded and
- *              printed immediately before the spawn and the window end
- *              (with exit code, or signal when signal-killed) immediately
- *              after the child returns — including nonzero exits, which are
- *              propagated unchanged. The child gets one added environment
- *              variable, `COMPOSE_E2E_HELPER_FAILURES`: the job-local file
- *              the e2e helpers append one sanitized structured line to per
- *              failed direct fetch. A missing or unwritable record never
- *              blocks or masks the workload.
+ *              stdio and no deadline; window marks record and print before
+ *              the spawn and after the child returns (exit code or signal),
+ *              nonzero exits propagate unchanged, and the child's one added
+ *              env var, `COMPOSE_E2E_HELPER_FAILURES`, names the job-local
+ *              spool the helpers write per failed fetch. A missing or
+ *              unwritable record never masks the workload's exit.
  * - finalize:  meant for an `if: always()` step. Streams collected evidence
  *              (final compose ps, per-container inspect facts, lifecycle
  *              events, API request logs) to stdout line by line as it is
@@ -38,16 +35,12 @@
  *              (PASS / UNSTABLE / INCONCLUSIVE / NOT_ATTEMPTED), and tears
  *              the Compose stack down last in a finally block, reporting
  *              cleanup separately from the verdict. Finalize also proves
- *              the request-rate budget from the full API request window:
- *              it counts every collected server log line (not a display
- *              sample), classifies incoming requests, 429 completions and
- *              rate-limit rejection records, joins them by request id,
- *              reads the helper-failure spool, checks that each recorded
- *              suite window holds observable traffic, and prints coverage,
- *              counts and sanitized matched records before a
- *              budget-verdict line. Missing, truncated or unparsable
- *              sources fail the budget closed instead of counting as
- *              clean.
+ *              the request-rate budget over the full API request window:
+ *              every collected log line counts (not a display sample),
+ *              classified and joined with the helper-failure spool by
+ *              request id, each recorded window checked for observable
+ *              traffic, everything printed before a budget-verdict line —
+ *              missing, truncated or unparsable sources fail closed.
  *
  * Modes for finalize: "matrix" (default) runs the real finalize path with
  * the budget gate enforced; "default-budget" runs the same evidence with a
@@ -1049,11 +1042,10 @@ async function runCheckpoint(ctx) {
 }
 
 /**
- * The workload wrapper: one e2e suite under a recorded UTC window. The
- * window name is validated but an invalid name never blocks or masks the
- * workload — the usage error is printed, nothing is recorded, and the
- * child still runs with its exit propagated. The child argv after `--` is
- * passed verbatim: never flag-parsed, never reordered.
+ * The workload wrapper: one e2e suite under a recorded UTC window. An
+ * invalid window name never blocks or masks the run (usage error printed,
+ * nothing recorded, child still runs with its exit propagated), and the
+ * argv after `--` passes verbatim — never flag-parsed or reordered.
  */
 async function runWorkload(ctx) {
   const { out, childArgv, recordDir, runner, now } = ctx;
@@ -1606,12 +1598,10 @@ export function scanLogText(text, { windowRanges = [], interestingReqIds = new S
         }
       }
     } else if (msg === "request rejected") {
-      // the app's mapped rejection carries the validated code "rate-limited"
-      // with or without a numeric status: the same 429 rejection either way.
-      // EVERY OTHER integer status is a mapped client error (a 400
-      // validation failure, a 404) and a VALID record — counted
-      // informationally, never a problem. Only a rejection with neither an
-      // integer status nor the validated code is malformed evidence.
+      // A rejection with a 429 status or the validated "rate-limited" code is
+      // the same 429 rejection either way; any OTHER integer status is a mapped
+      // client error, counted informationally, never a problem; neither marker
+      // means malformed evidence.
       if (entry.errStatusCode === 429 || entry.errCode === RATE_LIMITED_CODE) {
         scan.rejections429++;
         if (entry.reqId !== null) scan.rejectionReqIds.add(entry.reqId);
@@ -1627,11 +1617,7 @@ export function scanLogText(text, { windowRanges = [], interestingReqIds = new S
   return scan;
 }
 
-/**
- * Counts one histogram key with a cardinality cap: past the cap every
- * further distinct value counts into the fixed overflow key, so a hostile
- * or broken log cannot grow the maps unbounded; the display stays top-N.
- */
+/** Counts one histogram key; the cardinality cap rationale sits at the constant. */
 function bumpHistogram(map, key) {
   const stored = map.size >= HISTOGRAM_KEY_CAP && !map.has(key) ? HISTOGRAM_OVERFLOW_KEY : key;
   map.set(stored, (map.get(stored) ?? 0) + 1);
@@ -1831,11 +1817,9 @@ function parseHelperFailure(line) {
   const rawStatus = obj.status;
   const status =
     Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599 ? rawStatus : null;
-  // row consistency: http and body-transfer failures carry the observed
-  // status, connection failures carry none. A connection row is valid only
-  // when the status is literally absent or null — any PRESENT value (a
-  // fractional number, a string, an out-of-range integer) makes the whole
-  // line invalid, counted with the other unparsable spool lines
+  // Row consistency: http and body-transfer rows carry the observed status,
+  // connection rows none — any present-but-invalid status value makes the
+  // whole line invalid, counted with the other unparsable spool lines.
   if (klass !== "connection" && status === null) return null;
   if (klass === "connection" && rawStatus !== undefined && rawStatus !== null) return null;
   const requestId =
@@ -1917,11 +1901,10 @@ function validExpectedWindowRanges(windows) {
 }
 
 /**
- * Emits the whole budget section: per-window lines, coverage, traffic,
- * counts, sanitized matched records, per-helper correlation, and the
- * budget-verdict line. Returns the budget verdict so the exit logic can
- * combine it with the stability verdict. Every value is validated before it
- * is printed; the vocabulary is fixed and the samples bounded.
+ * Emits the whole budget section (per-window lines, coverage, traffic,
+ * counts, sanitized matched records, helper correlation, verdict), returns
+ * the verdict for the exit logic to combine with the stability verdict;
+ * every printed value is validated, vocabulary fixed, samples bounded.
  */
 function emitBudgetSection(
   out,

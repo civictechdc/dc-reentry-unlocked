@@ -11,37 +11,21 @@ import type { APIRequestContext, APIResponse } from "@playwright/test";
  * context, native `fetch`, raw `node:http`) while classifying exactly once
  * at the direct-fetch boundary.
  *
- * Failure contract: a direct fetch fails on its FIRST failure and is never
- * retried here — the thrown `DirectFetchError` names what happened: the
- * HTTP status when the API answered, the connection failure when it did
- * not, or a body-transfer failure when headers arrived but the body did not
- * survive the wire. A malformed successful response is NOT a connection
- * failure — callers do their own parsing so a bad 200 body surfaces as a
- * parse error.
- *
- * Every failure line is a single sanitized sentence fit for CI logs:
- * origin + pathname only (never a query, fragment, or userinfo), request
- * ids only in their plain token form, status text only when it is
- * printable single-line ASCII, and never a raw error message, a raw header
- * map, or a response body.
- *
- * Persistence: at the single classification point each failure also (a)
- * writes one structured stderr line with a fixed `direct-fetch-failure `
- * prefix, and (b) when `COMPOSE_E2E_HELPER_FAILURES` names a file, appends
- * one JSON line to it — a single best-effort write that can never throw or
- * change the test outcome. The spool is what the job's finalize step joins
- * against the API's own request log, so a passing test retry can never
- * erase the first attempt's failure.
+ * Contract: one classified, sanitized, single-line failure per fetch,
+ * never retried — the first failure throws and names what happened (HTTP
+ * status, connection failure, or body-transfer). Persistence: at the
+ * single classification point each failure also writes one stderr line
+ * and, when `COMPOSE_E2E_HELPER_FAILURES` names a file, appends one JSON
+ * line to that spool — best-effort writes that can never throw or change
+ * the test outcome; the finalize step joins the spool against the API's
+ * own request log, so a later passing retry cannot erase the first
+ * attempt's failure.
  */
 
 /** How the direct fetch failed, as reported on the thrown error. */
 export type DirectFetchClass = "http" | "connection" | "body-transfer";
 
-/**
- * Rate-limit response headers reduced to validated numeric values: a value
- * is kept only when its raw header is a plain 1-9 digit integer, otherwise
- * the field stays null.
- */
+/** Rate-limit response headers reduced to validated numeric values. */
 export type LimiterFields = {
   limit: number | null;
   remaining: number | null;
@@ -140,11 +124,9 @@ function limiterFromHeaders(
 }
 
 /**
- * The single failure-classification point: builds the sanitized spool
- * record, writes the one stderr sentence, and appends one JSON line to the
- * job-local spool when the environment names one — best-effort on both
- * paths, so persistence can never throw or change the test outcome. Then
- * returns the classified error for the caller to throw.
+ * The single failure-classification point: persists best-effort (both
+ * writes can never throw or change the test outcome), then returns the
+ * classified error for the caller to throw.
  */
 function classifiedFailure(fields: FailureFields): DirectFetchError {
   const record: FailureRecord = {
@@ -179,13 +161,10 @@ function classifiedFailure(fields: FailureFields): DirectFetchError {
   const spoolPath = process.env[SPOOL_ENV];
   if (typeof spoolPath === "string" && spoolPath !== "") {
     try {
-      // O_NOFOLLOW: a symlink planted at the spool path must never be
-      // written through — the open fails and the guard swallows it.
-      // O_NONBLOCK: a FIFO planted there must fail the open fast (ENXIO
-      // with no reader) instead of hanging the worker on the write; a
-      // regular file is unaffected. The numeric open flags are accepted at
-      // runtime (they have no string flag form); the option type only
-      // declares the strings.
+      // O_NOFOLLOW refuses a planted symlink; O_NONBLOCK makes a planted FIFO fail
+      // the open fast (ENXIO with no reader) instead of hanging the worker on the
+      // write. The numeric flags are runtime-only (no string flag form), and a
+      // non-regular file at the path is closed unwritten — never fed or blocked on.
       const fd = openSync(
         spoolPath,
         (fsConstants.O_APPEND |
@@ -196,9 +175,6 @@ function classifiedFailure(fields: FailureFields): DirectFetchError {
         0o600,
       );
       try {
-        // the spool is an append-only regular file or nothing: a FIFO, a
-        // device, or a directory at the path is closed and never written —
-        // the writer must never feed (or block on) anything else
         if (fstatSync(fd).isFile()) {
           writeSync(fd, `${JSON.stringify(record)}\n`);
         }
@@ -231,13 +207,9 @@ export class DirectFetchError extends Error {
   readonly code: string | undefined;
 
   constructor(fields: FailureFields) {
-    // Sanitize before both the message and the fields are built, so the
-    // published sentence and the published fields always agree: label stays
-    // the call-site literal; request id and code pass through their shape
-    // guards; the status text through its printable-line guard. The
-    // assembled single-line message then goes through the workflow-command
-    // neutralizer — even a caller-supplied label carrying `##[` can never
-    // reach the job log through Playwright's failure report.
+    // Sanitize before both the message and the fields are built, so the published
+    // sentence and the published fields always agree and never carry a raw forged
+    // status line; the neutralizer then keeps even a `##[`-carrying label out of the log.
     const requestId = sanitizeRequestId(fields.requestId);
     const code =
       fields.code !== undefined && ERROR_CODE_PATTERN.test(fields.code) ? fields.code : undefined;
@@ -246,8 +218,6 @@ export class DirectFetchError extends Error {
     this.label = fields.label;
     this.class = fields.class;
     this.status = fields.status;
-    // Every published field carries the sanitized value only — never a raw
-    // status line a server could forge.
     this.statusText = sanitizeStatusText(fields.statusText);
     this.requestId = requestId;
     this.location = fields.location;
@@ -337,17 +307,14 @@ function singleLine(message: string): string {
 }
 
 /**
- * The Playwright request-context entry: one explicit GET with status
- * failures left unthrown (`failOnStatusCode: false`), zero network retries,
- * and no redirect following; the caller keeps the response for its own
- * parsing and explicit status work. A rejected request classifies as a
- * connection failure; a non-OK response as an HTTP failure.
+ * The Playwright request-context entry: one explicit GET; a rejected request
+ * classifies as a connection failure, a non-OK response as an HTTP failure,
+ * and the caller keeps the response for its own parsing.
  *
  * Note: Playwright resolves the `APIResponse` only after the whole body has
- * arrived, so a connection cut mid-body surfaces HERE as a code-less
- * connection failure — the public request API offers no raw-stream hook,
- * so it cannot be classified as a body-transfer failure (the raw
- * `fetchWireHead` entry exists for exactly that).
+ * arrived (no raw-stream hook on the public request API), so a cut mid-body
+ * surfaces HERE as a code-less connection failure — `fetchWireHead` exists
+ * for exactly that classification.
  */
 export async function directApiFetch(
   context: APIRequestContext,
@@ -450,17 +417,13 @@ export type WireHead = {
 };
 
 /**
- * The raw `node:http` entry for wire measurements: one request, the status
- * and request id checked from the response headers BEFORE any body decode
- * (a non-OK answer rejects before the stream is handed over), request-side
- * errors classified as connection failures, and response-side errors or a
- * premature close classified as body-transfer failures instead of hanging
- * or crashing the process. `acceptEncoding` overrides any caller header so
- * the encoding negotiation stays explicit at the call site.
- *
- * The entry imposes no socket deadline of its own (unchanged from the
- * measurement code it replaced): a hanging fetch is bounded by the test
- * timeout, not by this helper.
+ * The raw `node:http` entry for wire measurements: the status and request id
+ * are checked from the response headers before any body decode, so a non-OK
+ * answer rejects before the stream is handed over; request-side errors
+ * classify as connection failures, response-side errors or a premature close
+ * as body-transfer failures. `acceptEncoding` overrides any caller header so
+ * the negotiation stays explicit at the call site, and the entry imposes no
+ * socket deadline of its own — a hang is bounded by the test timeout.
  */
 export function fetchWireHead(
   options: Omit<RequestOptions, "headers"> & { headers?: OutgoingHttpHeaders },
@@ -531,10 +494,9 @@ export function fetchWireHead(
           });
         });
         transferFailure.catch(() => {});
-        // the head is settled the moment the caller receives it: a late
+        // The head settles the moment the caller receives it: a late
         // request-side error after this point must neither persist a
-        // second record nor reject (the settled guard covers both settle
-        // paths)
+        // second record nor reject — the settled guard covers both paths.
         settled = true;
         resolve({
           status,
@@ -546,8 +508,6 @@ export function fetchWireHead(
       },
     );
     request.on("error", (error) => {
-      // the head may already be settled (classified or resolved): classifying
-      // again would persist a second record for the same fetch
       if (settled) return;
       settle(
         classifiedFailure({
