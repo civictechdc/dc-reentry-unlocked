@@ -95,7 +95,7 @@ finalizer together if wiring fails. Keep deployment blocked.
   diagnostic mode, unchanged normal modes, and rejection of unknown
   dispatch values. Check diagnostic reporting without budget enforcement
   or stability bypass.
-- [ ] 2.5 Human-gated: Dispatch once with
+- [x] 2.5 Human-gated: Dispatch once with
   `gh workflow run full.yml --ref <implementation-branch> -f compose-mode=default-budget`.
   Read the
   matrix job log with `gh run view --job <id> --log`; confirm both suites
