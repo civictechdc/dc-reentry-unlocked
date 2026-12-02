@@ -64,7 +64,7 @@ finalizer together if wiring fails. Keep deployment blocked.
 
 ## 2. First-failure classification and budget proof
 
-- [ ] 2.1 Extract one shared test-only direct-fetch helper module with
+- [x] 2.1 Extract one shared test-only direct-fetch helper module with
   no Playwright test registration. Import it from the Playwright call
   sites and a Vitest suite under `apps/web/src/**/*.test.ts`. Wire the
   three map helpers and inline identity-encoding fetch; remove the card
@@ -72,14 +72,14 @@ finalizer together if wiring fails. Keep deployment blocked.
   `pnpm -C apps/web test` unit-tests HTTP 429, other non-OK status,
   no-response classification, request ID, single attempts and unchanged
   successful response handling.
-- [ ] 2.2 Apply D4 to the native-fetch filter oracle and raw HTTP
+- [x] 2.2 Apply D4 to the native-fetch filter oracle and raw HTTP
   `measureWire` through the same helper module, preserving measurement,
   encoding headers and transport. Verify: `pnpm -C apps/web test` covers
   raw request and response-stream errors, status/request ID, single attempts
   and successful byte measurement. In the same suite, add a static source
   check that verifies each of the six D4 call sites uses the shared path
   without a bypass or inner retry; do not import Playwright spec modules.
-- [ ] 2.3 Enforce D5 from the full API request window. Record suite UTC
+- [x] 2.3 Enforce D5 from the full API request window. Record suite UTC
   start/end or skip, workload cutoff and first-attempt helper failures;
   correlate by request ID and log bounded, sanitized evidence before
   returning the gate exit. Keep the CI budget and application default
@@ -88,7 +88,7 @@ finalizer together if wiring fails. Keep deployment blocked.
   correlation and counts before display truncation. Each normal-budget
   rejection case must print evidence and return nonzero, even when a
   whole-test retry later passes.
-- [ ] 2.4 Add Full's isolated `default-budget` mode (D6, D9). Verify:
+- [x] 2.4 Add Full's isolated `default-budget` mode (D6, D9). Verify:
   `pnpm test` checks the fixed 100/60 s budget on one boot, spec execution
   after BDD failure only in diagnostic mode after successful boot and
   absent cancellation, production probe and sibling jobs skipped in
