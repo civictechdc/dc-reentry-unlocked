@@ -13,6 +13,7 @@ import {
   parsePinPoints,
   unitBehindFirstCard,
 } from "./steps/map.steps.ts";
+import { directApiFetch } from "./helpers/direct-fetch.ts";
 
 /**
  * The address label is a speech bubble painted by the `units-pins-label`
@@ -70,8 +71,7 @@ async function canvasPinToHover(
       Math.min(p.x, canvasBox.width - p.x, p.y, canvasBox.height - p.y);
     return edge(candidate.point) > edge(best.point) ? candidate : best;
   });
-  const response = await page.request.get(`${API_BASE}/units`);
-  expect(response.ok(), "the units endpoint answers for the hover helper").toBeTruthy();
+  const response = await directApiFetch(page.request, `${API_BASE}/units`, "hover helper");
   const { units } = (await response.json()) as { units: Array<{ id: string }> };
   const unit = units[chosen.index];
   expect(unit, "the picked pin's result-set index resolves to a unit").toBeTruthy();

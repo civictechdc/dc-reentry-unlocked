@@ -1,6 +1,7 @@
 import { expect, type Page } from "@playwright/test";
 import { When, Then } from "./bdd.ts";
 import { openApp, expectResultsLoaded } from "./app.steps.ts";
+import { nativeDirectFetch } from "../helpers/direct-fetch.ts";
 
 /**
  * Golden-path steps for the dynamic-filtering scenarios: map and card list
@@ -32,23 +33,19 @@ Then(
     // the same set — equal-sized but different sets fail here, not just
     // equal counts. The oracle URL follows the same env override the app
     // bundle uses (VITE_API_URL), so the suite stays honest against a
-    // relocated API base.
+    // relocated API base. The oracle keeps its native fetch through the
+    // shared direct-fetch helper, which sanitizes every failure line to
+    // origin + pathname only — a credential-bearing VITE_API_URL must
+    // never echo its query or userinfo into CI logs.
     const apiBase = process.env.VITE_API_URL ?? "http://127.0.0.1:3000";
-    const apiUnitIds = await fetch(`${apiBase}/units?ward=5&housing-type=transitional`)
-      .then((response) => {
-        if (!response.ok) {
-          // Origin + pathname only: a credential-bearing VITE_API_URL must
-          // never echo its query or userinfo into CI logs.
-          const oracleUrl = new URL(response.url);
-          throw new Error(
-            `oracle fetch failed: ${response.status} ${response.statusText} at ${oracleUrl.origin}${oracleUrl.pathname}`,
-          );
-        }
-        return response.json();
-      })
+    const apiUnitIds = await nativeDirectFetch(
+      fetch,
+      `${apiBase}/units?ward=5&housing-type=transitional`,
+      "oracle",
+    )
+      .then((response) => response.json())
       .then((payload: { units: { id: string }[] }) => payload.units.map((unit) => unit.id))
-      .then((ids) => ids.sort());
-    // The refresh lands when the visible count line re-renders (the shell's
+      .then((ids) => ids.sort()); // The refresh lands when the visible count line re-renders (the shell's
     // status region carries the announcement): gate the synchronization
     // assertions on it, not on a sleep.
     await expect(page.locator(".result-count")).toContainText(

@@ -2,8 +2,10 @@ import { afterEach, describe, expect, test } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -17,7 +19,9 @@ import {
   cmdlineArgvMatches,
   defaultCapture,
   defaultRunner,
+  recordFileKind,
   runPhase,
+  scanLogText,
 } from "./compose-e2e-finalizer.mjs";
 
 /**
@@ -32,7 +36,9 @@ import {
 
 const PREFIX = "compose-finalizer ";
 const WORKLOAD_CUTOFF = "2026-03-01T12:00:00.000Z";
+const LOG_TS_BDD = "2026-03-01T11:33:00.000Z";
 const FINALIZER_SCRIPT = fileURLToPath(new URL("./compose-e2e-finalizer.mjs", import.meta.url));
+const HELPER_FAILURES_FILE = "helper-failures.ndjson";
 
 const tmpDirs = [];
 function tmpDir() {
@@ -72,6 +78,21 @@ function baseRecord(overrides = {}) {
       health: "healthy",
       startedAt: "2026-03-01T11:30:10.000Z",
     },
+    // the workload wrapper's recorded suite windows for a complete matrix job
+    windows: [
+      {
+        name: "bdd",
+        startUtc: "2026-03-01T11:32:00.000Z",
+        endUtc: "2026-03-01T11:34:00.000Z",
+        exitCode: 0,
+      },
+      {
+        name: "spec",
+        startUtc: "2026-03-01T11:34:00.000Z",
+        endUtc: "2026-03-01T11:36:00.000Z",
+        exitCode: 0,
+      },
+    ],
     ...overrides,
   };
 }
@@ -142,8 +163,26 @@ function stableSpoolEvents() {
   return eventLine("start", ID_A, 1000) + eventLine("health_status", ID_A, 2000);
 }
 
-function pinoLine(level, msg, extras = {}) {
-  return `${LOG_TS} ${JSON.stringify({ level, msg, time: 1772000000000, ...extras })}\n`;
+function pinoLine(level, msg, extras = {}, ts = LOG_TS) {
+  return `${ts} ${JSON.stringify({ level, msg, time: 1772000000000, ...extras })}\n`;
+}
+
+/** A structured helper-failure record line the e2e helper persists on 429s. */
+function helperFailureLine(overrides = {}) {
+  return (
+    JSON.stringify({
+      schema: 1,
+      utc: LOG_TS,
+      label: "card helper",
+      class: "http",
+      status: 429,
+      requestId: "helper-429-1",
+      location: "http://127.0.0.1:3000/api/units",
+      code: null,
+      limiter: { limit: 100000, remaining: 0, reset: 59, retryAfter: 59 },
+      ...overrides,
+    }) + "\n"
+  );
 }
 
 const reply = (stdout, over = {}) => ({
@@ -193,8 +232,22 @@ const goneContainer = (id) => ({
 });
 
 function cleanLogsStdout() {
-  // the nested req/res shape is what Fastify's built-in logger emits
+  // the nested req/res shape is what Fastify's built-in logger emits; the two
+  // incoming-request lines are the observable traffic the request-budget gate
+  // requires inside each recorded suite window (bdd then spec)
   return (
+    pinoLine(
+      30,
+      "incoming request",
+      { reqId: 10, req: { method: "GET", url: "/api/units" } },
+      LOG_TS_BDD,
+    ) +
+    pinoLine(
+      30,
+      "incoming request",
+      { reqId: 11, req: { method: "GET", url: "/api/units" } },
+      LOG_TS,
+    ) +
     pinoLine(30, "server listening", { reqId: 1 }) +
     pinoLine(30, "request completed", {
       reqId: 2,
@@ -247,6 +300,16 @@ function verdictValue(lines) {
 }
 function reasonValue(lines) {
   const m = verdictLine(lines)?.match(/reason="([a-z-]+)"/);
+  return m ? m[1] : null;
+}
+function budgetLine(lines) {
+  return lines.find((l) => l.startsWith(PREFIX + "budget-verdict "));
+}
+function budgetVerdictValue(lines) {
+  return budgetLine(lines)?.split(" ")[2] ?? null;
+}
+function budgetReasonValue(lines) {
+  const m = budgetLine(lines)?.match(/reason="([a-z0-9-]+)"/);
   return m ? m[1] : null;
 }
 
@@ -431,6 +494,24 @@ describe("defaultRunner detachment", () => {
     expect(detachedPgid, "a deadline command leads its own process group").toBe(detachedPid);
     expect(attachedPgid, "a deadline-less command stays in the runner's group").not.toBe(
       attachedPid,
+    );
+  }, 15000);
+
+  test("removes its signal forwarders when the child closes so none linger on the process", async () => {
+    const sigintBefore = process.listenerCount("SIGINT");
+    const sigtermBefore = process.listenerCount("SIGTERM");
+
+    const result = await defaultRunner(["node", "-e", ""], {
+      deadlineMs: 5000,
+      forwardSignals: true,
+    });
+
+    expect(result.code).toBe(0);
+    expect(process.listenerCount("SIGINT"), "no SIGINT forwarder may outlive the child").toBe(
+      sigintBefore,
+    );
+    expect(process.listenerCount("SIGTERM"), "no SIGTERM forwarder may outlive the child").toBe(
+      sigtermBefore,
     );
   }, 15000);
 });
@@ -1122,27 +1203,45 @@ describe("finalize verdicts", () => {
     assertContractShape(res.lines);
   });
 
-  test("caps parsed log lines and flags the line truncation without printing the dropped tail", async () => {
+  test("counts every log line beyond the display sample cap before any truncation", async () => {
     const dir = tmpDir();
     writeRecordFile(dir, baseRecord());
     writeStatusFile(dir, "stopped");
     const lateMarker = "late-line-beyond-cap-7f3k";
+    // far more lines than the old display cap and more than the sample caps:
+    // every line must reach the counts, the tail must survive as a bounded
+    // sample, and nothing may be dropped before counting
     const manyLines =
-      `${LOG_TS} ${JSON.stringify({ level: 30, msg: "tick" })}\n`.repeat(200005) +
+      `${LOG_TS} ${JSON.stringify({ level: 30, msg: "tick" })}\n`.repeat(200003) +
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 10, req: { method: "GET", url: "/api/units" } },
+        LOG_TS_BDD,
+      ) +
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 11, req: { method: "GET", url: "/api/units" } },
+        LOG_TS,
+      ) +
       `${LOG_TS} ${JSON.stringify({ level: 30, msg: lateMarker })}\n`;
     const log = [];
     const runner = routeRunner(log, cleanRoutes({ logsStdout: manyLines }));
 
     const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
 
-    expect(
-      res.lines.some((l) => l.startsWith(PREFIX + 'log-lines-truncated truncated="true"')),
-    ).toBe(true);
     const logsLine = res.lines.find((l) => l.startsWith(PREFIX + "logs service="));
-    expect(logsLine).toContain('lines="200000"');
-    expect(res.lines.every((l) => !l.includes(lateMarker))).toBe(true);
+    expect(logsLine).toContain('lines="200006"');
+    // the last line beyond the cap is counted and surfaces only through the
+    // bounded last-line sample — never by dumping the tail
+    const lastSample = res.lines.filter((l) => l.includes(`scope="last"`));
+    expect(lastSample.some((l) => l.includes(lateMarker))).toBe(true);
+    expect(lastSample.length).toBeLessThanOrEqual(10);
+    const tickCount = res.lines.find((l) => l.includes(`msg="tick"`));
+    expect(tickCount).toContain('count="200003"');
     assertContractShape(res.lines);
-  }, 20000);
+  }, 30000);
 
   test("parses a pretty json array from compose ps like the json-lines shape", async () => {
     const dir = tmpDir();
@@ -1152,7 +1251,10 @@ describe("finalize verdicts", () => {
     const log = [];
     const runner = routeRunner(
       log,
-      cleanRoutes({ psStdout: JSON.stringify([psRow(ID_A)], null, 2) }),
+      cleanRoutes({
+        psStdout: JSON.stringify([psRow(ID_A)], null, 2),
+        logsStdout: cleanLogsStdout(),
+      }),
     );
 
     const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
@@ -1398,7 +1500,8 @@ describe("finalize output contract under hostile field data", () => {
     const hostile = "::error::injected\x1b[31m%0A${{ secrets.MY_SECRET }}";
     const spacedValue = "two words and a tab\there";
     const nonjsonMarker = "hidden-nonjson-marker-zx92q";
-    const bidiValue = "line\u2028separator\u2029mark\u200e\u202cbidi\u007f\u0085\u061cdel";
+    const bidiValue =
+      "line\u2028separator\u2029mark\u200e\u202cbidi\u007f\u0085\u061cdel\u200bzwsp\u2060wj\u{e0041}tag";
     const longMsg = "x".repeat(5000);
     const record = baseRecord({
       boot: { ...baseRecord().boot, status: bidiValue + "\r\nescaped", health: hostile },
@@ -1420,11 +1523,51 @@ describe("finalize output contract under hostile field data", () => {
       }) +
       pinoLine(30, "request completed", {
         reqId: 9,
-        req: { method: "GET", url: `//evil.example.com/api/units?x=${secret}` },
+        req: { method: "GET", url: `//evil.example.com##[add-mask]x/api/units?x=${secret}` },
         res: { statusCode: 200 },
         responseTime: 3,
       }) +
+      pinoLine(
+        30,
+        `request completed##[error]forged ${"z".repeat(5000)} ##[add-mask]x`,
+        {
+          reqId: 8,
+          req: { method: "GET", url: "/api/units" },
+          res: { statusCode: 200 },
+          responseTime: 1,
+        },
+        LOG_TS_BDD,
+      ) +
+      // observable traffic in both recorded windows keeps the budget on the
+      // complete-evidence path: the hostile fields above are then judged on
+      // a PASS budget, not hidden behind a no-traffic rejection
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 20, req: { method: "GET", url: "/api/units" } },
+        LOG_TS_BDD,
+      ) +
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 21, req: { method: "GET", url: "/api/units" } },
+        LOG_TS,
+      ) +
       `raw\u000bnonjson ${nonjsonMarker}\n`;
+    // a spool row whose label and location carry the legacy `##[` workflow
+    // command prefix: a connection row (no status) keeps the budget on the
+    // complete-evidence path
+    writeFileSync(
+      path.join(dir, HELPER_FAILURES_FILE),
+      helperFailureLine({
+        class: "connection",
+        status: null,
+        requestId: null,
+        limiter: null,
+        label: "card ##[add-mask]x helper",
+        location: "http://127.0.0.1:3000/api/units##[error]forged",
+      }),
+    );
     const log = [];
     const runner = routeRunner(log, [
       { when: isPs, reply: reply(`${JSON.stringify(psRow(ID_A, { Name: spacedValue }))}\n`) },
@@ -1458,6 +1601,22 @@ describe("finalize output contract under hostile field data", () => {
     expect(evidence).toContain("\\u007f");
     expect(evidence).toContain("\\u0085");
     expect(evidence).toContain("\\u061c");
+    // zero-width spies, the word joiner and the Unicode tag range are
+    // escaped as well — a hidden tag character cannot ride a value bare,
+    // and a supplementary code point escapes as its real surrogate pair
+    expect(evidence).not.toContain("\u200b");
+    expect(evidence).not.toContain("\u2060");
+    expect(evidence).not.toContain("\u{e0041}");
+    expect(evidence).toContain("\\u200b");
+    expect(evidence).toContain("\\u2060");
+    expect(evidence).toContain("\\udb40\\udc41");
+    expect(evidence).not.toContain("\\ue0041");
+    // the legacy `##[` workflow-command prefix is neutralized in EVERY
+    // quoted value — a log msg and a spool label/location carrying it are
+    // emitted with the escape text instead, and no line holds the marker
+    expect(res.lines.every((l) => !l.includes("##["))).toBe(true);
+    expect(evidence).toContain("#\\u005b[error]forged");
+    expect(evidence).toContain("#\\u005b[add-mask]x");
     // url fields reduce to the path after the authority, query stripped
     expect(evidence).toContain('url="/api/units"');
     // the nested Fastify shape is what is parsed: statusCode="500" exists
@@ -1470,10 +1629,24 @@ describe("finalize output contract under hostile field data", () => {
     expect(evidence).toContain('log-nonjson-count count="1"');
     expect(evidence).toMatch(/bytes="\d+"/);
     expect(verdictValue(res.lines)).toBe("PASS");
+    // the fixture's evidence is complete (traffic in both windows, intact
+    // log source): the budget passes and the job exits zero — the hostile
+    // fields above must never turn into a budget rejection
+    expect(budgetVerdictValue(res.lines)).toBe("PASS");
+    expect(res.exitCode).toBe(0);
   });
 });
 
 describe("record dir hygiene", () => {
+  test("closes the descriptor of each kind check so repeated checks never exhaust the fd table", () => {
+    const dir = tmpDir();
+    writeFileSync(path.join(dir, "events.ndjson"), "{}\n");
+    for (let i = 0; i < 400; i++) {
+      expect(recordFileKind(dir, "events.ndjson")).toBe("regular");
+    }
+    expect(recordFileKind(dir, "absent.ndjson")).toBe("absent");
+  });
+
   test("fails closed without reading a symlinked observation record", async () => {
     const dir = tmpDir();
     const real = path.join(dir, "real-observation.json");
@@ -1808,6 +1981,79 @@ describe("setup phase", () => {
     expect(res.exitCode).toBe(2);
     assertContractShape(res.lines);
   });
+
+  test("clears symlinks planted at the append-target names without touching their targets", async () => {
+    const dir = tmpDir();
+    const runner = routeRunner(
+      [],
+      [
+        {
+          when: (args) => args[0] === "docker" && args[1] === "compose" && args[2] === "config",
+          reply: reply(JSON.stringify({ name: "dc-reentry-unlocked" }) + "\n"),
+        },
+      ],
+    );
+    // files planted before setup must never redirect the spooler's or the
+    // helpers' later appends: setup unlinks both names outright
+    const eventsTarget = path.join(dir, "real-events-target.ndjson");
+    const helperTarget = path.join(dir, "real-helper-target.ndjson");
+    writeFileSync(eventsTarget, "target-events\n");
+    writeFileSync(helperTarget, "target-helper\n");
+    symlinkSync(eventsTarget, path.join(dir, "events.ndjson"));
+    symlinkSync(helperTarget, path.join(dir, HELPER_FAILURES_FILE));
+
+    const res = await runPhase("setup", ["--record", dir], {
+      runner,
+      capture: captureFake([]),
+      sink: () => {},
+      env: { COMPOSE_PROJECT_NAME: "dc-reentry-unlocked" },
+      now: () => WORKLOAD_CUTOFF,
+    });
+
+    expect(res.exitCode).toBe(0);
+    // both planted links are gone from the record dir
+    expect(existsSync(path.join(dir, "events.ndjson"))).toBe(false);
+    expect(existsSync(path.join(dir, HELPER_FAILURES_FILE))).toBe(false);
+    // neither write ever reached through a link: the targets are untouched
+    expect(readFileSync(eventsTarget, "utf8")).toBe("target-events\n");
+    expect(readFileSync(helperTarget, "utf8")).toBe("target-helper\n");
+  });
+
+  test("replaces a symlinked record directory with a real mode-0700 directory before writing", async () => {
+    const dir = tmpDir();
+    const victim = path.join(dir, "victim");
+    mkdirSync(victim);
+    const planted = path.join(dir, "planted-record");
+    symlinkSync(victim, planted);
+    const runner = routeRunner(
+      [],
+      [
+        {
+          when: (args) => args[0] === "docker" && args[1] === "compose" && args[2] === "config",
+          reply: reply(JSON.stringify({ name: "dc-reentry-unlocked" }) + "\n"),
+        },
+      ],
+    );
+
+    const res = await runPhase("setup", ["--record", planted], {
+      runner,
+      capture: captureFake([]),
+      sink: () => {},
+      env: { COMPOSE_PROJECT_NAME: "dc-reentry-unlocked" },
+      now: () => WORKLOAD_CUTOFF,
+    });
+
+    expect(res.exitCode).toBe(0);
+    // the record path is a real directory now, not a link
+    const st = lstatSync(planted);
+    expect(st.isSymbolicLink()).toBe(false);
+    expect(st.isDirectory()).toBe(true);
+    expect(st.mode & 0o777).toBe(0o700);
+    // the victim directory setup would have written through stays empty
+    expect(readdirSync(victim)).toEqual([]);
+    // and the observation record landed in the recreated directory
+    expect(existsSync(path.join(planted, "observation.json"))).toBe(true);
+  });
 });
 
 describe("up phase", () => {
@@ -1903,6 +2149,1585 @@ describe("checkpoint phase", () => {
     });
 
     expect(res.exitCode).toBe(1);
+    assertContractShape(res.lines);
+  });
+});
+
+describe("workload phase", () => {
+  function workloadRunner(log, outcome) {
+    return async (args, opts = {}) => {
+      log.push({ args: [...args], opts: { ...opts } });
+      return typeof outcome === "function" ? outcome() : outcome;
+    };
+  }
+
+  test("records the suite window markers around the child and propagates a zero exit", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const log = [];
+    const sinkLines = [];
+    let sinkLengthAtSpawn = -1;
+    let sinkLengthAtClose = -1;
+    let recordAtSpawn = null;
+    const runner = async (args, opts) => {
+      log.push({ args: [...args], opts: { ...opts } });
+      // the START marker must already be persisted when the child spawns,
+      // exactly like the up phase's boot-attempt mark
+      recordAtSpawn = JSON.parse(readFileSync(path.join(dir, "observation.json"), "utf8"));
+      sinkLengthAtSpawn = sinkLines.length;
+      return reply("");
+    };
+    const times = ["2026-03-01T11:40:00.000Z", "2026-03-01T11:42:00.000Z"];
+
+    const res = await runPhase(
+      "workload",
+      ["--name", "bdd", "--", "xvfb-run", "-a", "pnpm", "-C", "apps/web", "e2e:bdd:ci"],
+      {
+        recordDir: dir,
+        runner,
+        sink: (line) => sinkLines.push(line),
+        now: () => times.shift() ?? WORKLOAD_CUTOFF,
+      },
+    );
+    sinkLengthAtClose = sinkLines.length;
+
+    expect(res.exitCode).toBe(0);
+    expect(recordAtSpawn.windows).toEqual([{ name: "bdd", startUtc: "2026-03-01T11:40:00.000Z" }]);
+    expect(sinkLines[sinkLengthAtSpawn - 1]).toBe(
+      `${PREFIX}window-start name="bdd" utc="2026-03-01T11:40:00.000Z"`,
+    );
+    expect(sinkLines.at(-1)).toBe(
+      `${PREFIX}window-end name="bdd" utc="2026-03-01T11:42:00.000Z" exit="0"`,
+    );
+    expect(sinkLengthAtClose).toBeGreaterThan(sinkLengthAtSpawn);
+    const call = log[0];
+    expect(call.args).toEqual(["xvfb-run", "-a", "pnpm", "-C", "apps/web", "e2e:bdd:ci"]);
+    expect(call.opts.deadlineMs).toBe(null);
+    expect(call.opts.inheritStdio).toBe(true);
+    expect(call.opts.env.COMPOSE_E2E_HELPER_FAILURES).toBe(path.join(dir, HELPER_FAILURES_FILE));
+    const record = JSON.parse(readFileSync(path.join(dir, "observation.json"), "utf8"));
+    expect(record.windows).toEqual([
+      {
+        name: "bdd",
+        startUtc: "2026-03-01T11:40:00.000Z",
+        endUtc: "2026-03-01T11:42:00.000Z",
+        exitCode: 0,
+      },
+    ]);
+    assertContractShape(res.lines);
+  });
+
+  test("propagates a nonzero child exit and still records the window end", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const log = [];
+    const runner = workloadRunner(log, reply("", { code: 7 }));
+
+    const res = await runPhase("workload", ["--name", "spec", "--", "pnpm", "e2e:ci"], {
+      recordDir: dir,
+      runner,
+      sink: () => {},
+    });
+
+    expect(res.exitCode).toBe(7);
+    expect(
+      res.lines.some((l) => l.includes('window-end name="spec"') && l.includes('exit="7"')),
+    ).toBe(true);
+    const record = JSON.parse(readFileSync(path.join(dir, "observation.json"), "utf8"));
+    expect(record.windows[0].exitCode).toBe(7);
+    assertContractShape(res.lines);
+  });
+
+  test("a second run of the same window name closes its own window, never an earlier interrupted one", async () => {
+    const dir = tmpDir();
+    writeRecordFile(
+      dir,
+      baseRecord({
+        windows: [{ name: "bdd", startUtc: "2026-03-01T11:30:00.000Z" }],
+      }),
+    );
+    const log = [];
+    const runner = workloadRunner(log, reply(""));
+    const times = ["2026-03-01T11:40:00.000Z", "2026-03-01T11:41:00.000Z"];
+
+    const res = await runPhase("workload", ["--name", "bdd", "--", "pnpm", "e2e:bdd:ci"], {
+      recordDir: dir,
+      runner,
+      sink: () => {},
+      now: () => times.shift() ?? WORKLOAD_CUTOFF,
+    });
+
+    expect(res.exitCode).toBe(0);
+    const record = JSON.parse(readFileSync(path.join(dir, "observation.json"), "utf8"));
+    // the earlier interrupted window keeps its interrupted shape — the new
+    // run's end marker lands on the window this run pushed, not on the
+    // first same-named window the record still holds
+    expect(record.windows[0]).toEqual({ name: "bdd", startUtc: "2026-03-01T11:30:00.000Z" });
+    expect(record.windows[1]).toEqual({
+      name: "bdd",
+      startUtc: "2026-03-01T11:40:00.000Z",
+      endUtc: "2026-03-01T11:41:00.000Z",
+      exitCode: 0,
+    });
+    assertContractShape(res.lines);
+  });
+
+  test("maps a signal death to a nonzero exit and records the signal on the window end", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const log = [];
+    const runner = workloadRunner(log, {
+      code: -1,
+      stdout: "",
+      stderr: "",
+      timedOut: false,
+      overflow: false,
+      signal: "SIGTERM",
+    });
+
+    const res = await runPhase("workload", ["--name", "spec", "--", "pnpm", "e2e:ci"], {
+      recordDir: dir,
+      runner,
+      sink: () => {},
+    });
+
+    expect(res.exitCode).not.toBe(0);
+    expect(res.lines.some((l) => l.includes('signal="SIGTERM"'))).toBe(true);
+    const record = JSON.parse(readFileSync(path.join(dir, "observation.json"), "utf8"));
+    expect(record.windows[0].signal).toBe("SIGTERM");
+    assertContractShape(res.lines);
+  });
+
+  test("runs the child unblocked when the window name is invalid and never records the window", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const log = [];
+    const runner = workloadRunner(log, reply(""));
+
+    const res = await runPhase("workload", ["--name", "Bogus!", "--", "pnpm", "e2e:ci"], {
+      recordDir: dir,
+      runner,
+      sink: () => {},
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(res.lines.some((l) => l.startsWith(PREFIX + "usage-error name-invalid"))).toBe(true);
+    expect(log).toHaveLength(1);
+    const record = JSON.parse(readFileSync(path.join(dir, "observation.json"), "utf8"));
+    expect(record.windows).toEqual([]);
+    assertContractShape(res.lines);
+  });
+
+  test("still runs the child and emits a fixed diagnostic when the record is missing", async () => {
+    const dir = tmpDir();
+    const log = [];
+    const runner = workloadRunner(log, reply(""));
+
+    const res = await runPhase("workload", ["--name", "bdd", "--", "pnpm", "e2e:bdd:ci"], {
+      recordDir: dir,
+      runner,
+      sink: () => {},
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(res.lines.some((l) => l.startsWith(PREFIX + "record-missing phase="))).toBe(true);
+    expect(log).toHaveLength(1);
+    assertContractShape(res.lines);
+  });
+
+  test("resolves the record directory from the flag so the spool path matches", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const log = [];
+    const runner = async (args, opts = {}) => {
+      log.push({ args: [...args], opts: { ...opts } });
+      return reply("");
+    };
+
+    const res = await runPhase(
+      "workload",
+      ["--record", dir, "--name", "bdd", "--", "pnpm", "e2e:bdd:ci"],
+      { runner, sink: () => {}, now: () => WORKLOAD_CUTOFF },
+    );
+
+    expect(res.exitCode).toBe(0);
+    expect(log[0].opts.env.COMPOSE_E2E_HELPER_FAILURES).toBe(path.join(dir, HELPER_FAILURES_FILE));
+    const record = JSON.parse(readFileSync(path.join(dir, "observation.json"), "utf8"));
+    expect(record.windows).toHaveLength(1);
+    assertContractShape(res.lines);
+  });
+
+  test("exits two and runs nothing when no child command follows the separator", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const log = [];
+    const runner = workloadRunner(log, reply(""));
+
+    const res = await runPhase("workload", ["--name", "bdd", "--"], {
+      recordDir: dir,
+      runner,
+      sink: () => {},
+    });
+
+    expect(res.exitCode).toBe(2);
+    expect(log).toHaveLength(0);
+    assertContractShape(res.lines);
+  });
+
+  test("exits two for an unknown flag in the workload head", async () => {
+    const dir = tmpDir();
+    const res = await runPhase("workload", ["--bogus", "x", "--", "pnpm", "e2e:ci"], {
+      recordDir: dir,
+      runner: workloadRunner([], reply("")),
+      sink: () => {},
+    });
+    expect(res.exitCode).toBe(2);
+    assertContractShape(res.lines);
+  });
+
+  test("reports a signal death as a nonzero code with the signal name", async () => {
+    const result = await defaultRunner(["node", "-e", "process.kill(process.pid, 'SIGTERM')"], {
+      deadlineMs: 5000,
+    });
+
+    expect(result.code).toBe(-1);
+    expect(result.signal).toBe("SIGTERM");
+  }, 10000);
+});
+
+describe("workload signal forwarding (process level)", () => {
+  test("a SIGTERM aimed at the wrapper kills the child and lands on the recorded window", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const child = spawn(
+      process.execPath,
+      [
+        FINALIZER_SCRIPT,
+        "workload",
+        "--record",
+        dir,
+        "--name",
+        "sig",
+        "--",
+        process.execPath,
+        "-e",
+        "console.log('child-pid', process.pid); setInterval(() => {}, 60000);",
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => {
+      stdout += String(chunk);
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += String(chunk);
+    });
+
+    let childPid = null;
+    try {
+      // wait until the wrapper printed window-start and the suite child
+      // announced its pid, then signal the wrapper
+      await new Promise((resolve, reject) => {
+        const startedAt = Date.now();
+        const poll = () => {
+          if (
+            stdout.includes(`${PREFIX}window-start name="sig"`) &&
+            /child-pid (\d+)/.test(stdout)
+          ) {
+            resolve();
+            return;
+          }
+          if (Date.now() - startedAt > 10000) {
+            reject(new Error(`window-start never appeared. stderr: ${stderr}`));
+            return;
+          }
+          setTimeout(poll, 50);
+        };
+        poll();
+      });
+      const pidMatch = stdout.match(/child-pid (\d+)/);
+      expect(pidMatch, "the suite child printed its own pid").not.toBeNull();
+      childPid = Number.parseInt(pidMatch[1], 10);
+
+      child.kill("SIGTERM");
+      const wrapperExit = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          reject(new Error(`wrapper did not exit. stdout: ${stdout}`));
+        }, 10000);
+        child.once("exit", (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+        child.once("error", reject);
+      });
+
+      // the wrapper propagates the killed child as a nonzero exit
+      expect(wrapperExit).not.toBe(0);
+      expect(stdout).toMatch(/window-end name="sig"[^\n]*signal="SIGTERM"/);
+      // the forwarded signal really killed the suite child
+      expect(alive(childPid), "the suite child is dead").toBe(false);
+      const record = JSON.parse(readFileSync(path.join(dir, "observation.json"), "utf8"));
+      expect(record.windows).toHaveLength(1);
+      expect(record.windows[0].name).toBe("sig");
+      expect(record.windows[0].endUtc).toEqual(expect.any(String));
+      expect(Number.isFinite(Date.parse(record.windows[0].endUtc))).toBe(true);
+      expect(record.windows[0].signal).toBe("SIGTERM");
+    } finally {
+      // a failing assertion must never orphan the suite child or the wrapper
+      if (childPid !== null && alive(childPid)) {
+        try {
+          process.kill(childPid, "SIGKILL");
+        } catch {}
+      }
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+    }
+  }, 20000);
+});
+
+describe("request budget gate", () => {
+  /** A log window holding one throttled request: incoming, rejection, 429 completion. */
+  function rejectedRequestLog(reqId) {
+    // observable traffic in the bdd window keeps the no-traffic check out of
+    // the way so the assertion lands on the rejection itself
+    return (
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 10, req: { method: "GET", url: "/api/units" } },
+        LOG_TS_BDD,
+      ) +
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId, req: { method: "GET", url: "/api/units" } },
+        LOG_TS,
+      ) +
+      pinoLine(
+        30,
+        "request rejected",
+        {
+          reqId,
+          err: { type: "Error", message: "Rate limit exceeded, retry in 59s", statusCode: 429 },
+        },
+        LOG_TS,
+      ) +
+      pinoLine(
+        30,
+        "request completed",
+        {
+          reqId,
+          req: { method: "GET", url: "/api/units" },
+          res: { statusCode: 429 },
+          responseTime: 2,
+        },
+        LOG_TS,
+      )
+    );
+  }
+
+  /** A log window holding one mapped client error: incoming, rejection, completion. */
+  function mappedClientErrorPair(status) {
+    return (
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 10, req: { method: "GET", url: "/api/units" } },
+        LOG_TS_BDD,
+      ) +
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 20, req: { method: "GET", url: "/api/units" } },
+        LOG_TS,
+      ) +
+      pinoLine(30, "request rejected", {
+        reqId: 20,
+        err: { type: "Error", message: "body validation failed", statusCode: status },
+      }) +
+      pinoLine(30, "request completed", {
+        reqId: 20,
+        req: { method: "GET", url: "/api/units" },
+        res: { statusCode: status },
+        responseTime: 3,
+      })
+    );
+  }
+
+  test("passes the request budget on complete windows with traffic in both suites", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(0);
+    expect(budgetVerdictValue(res.lines)).toBe("PASS");
+    const coverage = res.lines.find((l) => l.startsWith(PREFIX + "budget-coverage "));
+    expect(coverage).toContain('status="complete"');
+    const traffic = res.lines.filter((l) => l.startsWith(PREFIX + "budget-traffic "));
+    expect(traffic.some((l) => l.includes('name="bdd"') && l.includes('incoming="1"'))).toBe(true);
+    expect(traffic.some((l) => l.includes('name="spec"') && l.includes('incoming="1"'))).toBe(true);
+    const counts = res.lines.find((l) => l.startsWith(PREFIX + "budget-counts "));
+    expect(counts).toContain('incoming="2"');
+    assertContractShape(res.lines);
+  });
+
+  test("reports a coverage gap when a suite window was never recorded", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [baseRecord().windows[0]] }));
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(1);
+    expect(verdictValue(res.lines)).toBe("PASS");
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("window-gap");
+    const coverage = res.lines.find((l) => l.startsWith(PREFIX + "budget-coverage "));
+    expect(coverage).toContain('status="gap"');
+    assertContractShape(res.lines);
+  });
+
+  test("reports skipped-after-failure when the earlier suite window exited nonzero", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [{ ...baseRecord().windows[0], exitCode: 7 }] }));
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("window-skipped-after-failure");
+    const coverage = res.lines.find((l) => l.startsWith(PREFIX + "budget-coverage "));
+    expect(coverage).toContain('status="skipped-after-failure"');
+    const windowLine = res.lines.find((l) => l.startsWith(PREFIX + "budget-window "));
+    expect(windowLine).toContain('exit="7"');
+    assertContractShape(res.lines);
+  });
+
+  test("reports interrupted when a suite window has a start but no end", async () => {
+    const dir = tmpDir();
+    writeRecordFile(
+      dir,
+      baseRecord({
+        windows: [
+          baseRecord().windows[0],
+          { name: "spec", startUtc: LOG_TS_BDD, endUtc: null, exitCode: null },
+        ],
+      }),
+    );
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("window-interrupted");
+    const coverage = res.lines.find((l) => l.startsWith(PREFIX + "budget-coverage "));
+    expect(coverage).toContain('status="interrupted"');
+    assertContractShape(res.lines);
+  });
+
+  test("fails nonzero on a server rate-limit rejection with its completion and no helper error", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: rejectedRequestLog("req-429-1") }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(1);
+    expect(verdictValue(res.lines)).toBe("PASS");
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(res.lines.some((l) => l.includes('reason="server-429-completions"'))).toBe(true);
+    const counts = res.lines.find((l) => l.startsWith(PREFIX + "budget-counts "));
+    expect(counts).toContain('completions429="1"');
+    expect(counts).toContain('rejections429="1"');
+    expect(counts).toContain('pairs429="1"');
+    expect(counts).toContain('helperFailures="0"');
+    const rejection = res.lines.find((l) => l.includes('budget-record source="rejection"'));
+    expect(rejection).toContain('statusCode="429"');
+    expect(rejection).toContain('reqId="req-429-1"');
+    const completion = res.lines.find((l) => l.includes('budget-record source="completion"'));
+    expect(completion).toContain('statusCode="429"');
+    assertContractShape(res.lines);
+  });
+
+  test("fails the job on a persisted helper 429 whose later retry passed while the server log stays clean", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, HELPER_FAILURES_FILE), helperFailureLine());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    // the first attempt's 429 persists in the spool even though the retry
+    // passed: the gate must fail the job on the recorded first attempt
+    expect(res.exitCode).toBe(1);
+    expect(verdictValue(res.lines)).toBe("PASS");
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("helper-429");
+    const helper = res.lines.find((l) => l.startsWith(PREFIX + "budget-helper "));
+    expect(helper).toContain('class="http"');
+    expect(helper).toContain('status="429"');
+    // the helper record's time rides the line so it can be joined against
+    // the server-side request records
+    expect(helper).toContain(`utc="${LOG_TS}"`);
+    expect(helper).toContain('serverMatch="none"');
+    expect(helper).toContain('limiterLimit="100000"');
+    expect(helper).toContain('limiterRetryAfter="59"');
+    assertContractShape(res.lines);
+  });
+
+  test("joins a helper 429 to the server completion and rejection by request id", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(
+      path.join(dir, HELPER_FAILURES_FILE),
+      helperFailureLine({
+        requestId: "req-429-1",
+        limiter: { limit: 100000, remaining: 0, reset: 42, retryAfter: 42 },
+      }),
+    );
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: rejectedRequestLog("req-429-1") }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    const helper = res.lines.find((l) => l.startsWith(PREFIX + "budget-helper "));
+    expect(helper).toContain('requestId="req-429-1"');
+    expect(helper).toContain('serverMatch="joined"');
+    expect(helper).toContain('limiterLimit="100000"');
+    expect(helper).toContain('limiterRemaining="0"');
+    expect(helper).toContain('limiterRetryAfter="42"');
+    const counts = res.lines.find((l) => l.startsWith(PREFIX + "budget-counts "));
+    expect(counts).toContain('helper429="1"');
+    expect(counts).toContain('helper429Matched="1"');
+    assertContractShape(res.lines);
+  });
+
+  test("caps the budget-helper lines at the sample cap and counts the omitted remainder", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(
+      path.join(dir, HELPER_FAILURES_FILE),
+      Array.from({ length: 25 }, (_, i) =>
+        helperFailureLine({ label: `card helper ${i + 1}`, requestId: `helper-429-${i + 1}` }),
+      ).join(""),
+    );
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    const helperLines = res.lines.filter((l) => l.startsWith(PREFIX + "budget-helper "));
+    expect(helperLines.length).toBe(20);
+    const omitted = res.lines.find((l) => l.startsWith(PREFIX + "budget-helper-omitted "));
+    expect(omitted).toContain('count="5"');
+    // the total stays honest: every failure is counted even when not printed
+    const counts = res.lines.find((l) => l.startsWith(PREFIX + "budget-counts "));
+    expect(counts).toContain('helperFailures="25"');
+    // the sample cap never softens the gate: 25 persisted helper 429s still
+    // reject the budget and fail the job
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("helper-429");
+    expect(res.exitCode).toBe(1);
+    assertContractShape(res.lines);
+  });
+
+  test("fails closed when the api log collection is truncated", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+    const original = runner;
+    const overflowing = async (args, opts) => {
+      const result = await original(args, opts);
+      if (isLogs(args)) return { ...result, overflow: true };
+      return result;
+    };
+
+    const res = await finalize([], {
+      recordDir: dir,
+      runner: overflowing,
+      capture: captureFake([]),
+    });
+
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("incomplete-logs");
+    const counts = res.lines.find((l) => l.startsWith(PREFIX + "budget-counts "));
+    expect(counts).toBeDefined();
+    assertContractShape(res.lines);
+  });
+
+  test("fails closed on a request completion whose status is not an integer", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const stringStatus =
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 12, req: { method: "GET", url: "/api/units" } },
+        LOG_TS_BDD,
+      ) +
+      pinoLine(30, "request completed", {
+        reqId: 12,
+        req: { method: "GET", url: "/api/units" },
+        res: { statusCode: "429" },
+        responseTime: 1,
+      });
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: stringStatus }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("malformed-records");
+    const logs = res.lines.find((l) => l.startsWith(PREFIX + "logs "));
+    expect(logs).toContain('malformed="1"');
+    const counts = res.lines.find((l) => l.startsWith(PREFIX + "budget-counts "));
+    expect(counts).toContain('completions="0"');
+    assertContractShape(res.lines);
+  });
+
+  test("counts a rate-limited rejection without a numeric status as a 429 rejection", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const codeOnly =
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: "req-rl-1", req: { method: "GET", url: "/api/units" } },
+        LOG_TS_BDD,
+      ) +
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 11, req: { method: "GET", url: "/api/units" } },
+        LOG_TS,
+      ) +
+      pinoLine(30, "request rejected", { reqId: "req-rl-1", err: { code: "rate-limited" } });
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: codeOnly }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("server-rejections");
+    const logs = res.lines.find((l) => l.startsWith(PREFIX + "logs "));
+    expect(logs).toContain('malformed="0"');
+    const counts = res.lines.find((l) => l.startsWith(PREFIX + "budget-counts "));
+    expect(counts).toContain('rejections429="1"');
+    const rejection = res.lines.find((l) => l.includes('budget-record source="rejection"'));
+    expect(rejection).toContain('reqId="req-rl-1"');
+    expect(rejection).toContain('statusCode="none"');
+    assertContractShape(res.lines);
+  });
+
+  test("passes the budget when a mapped client-error rejection carries a 400 status", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: mappedClientErrorPair(400) }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    // a 400 validation failure logs "request rejected" at info with an
+    // integer status: a VALID record, counted informationally, never a
+    // malformed-records problem
+    expect(res.exitCode).toBe(0);
+    expect(budgetVerdictValue(res.lines)).toBe("PASS");
+    const logs = res.lines.find((l) => l.startsWith(PREFIX + "logs "));
+    expect(logs).toContain('malformed="0"');
+    const counts = res.lines.find((l) => l.startsWith(PREFIX + "budget-counts "));
+    expect(counts).toContain('rejections429="0"');
+    expect(counts).toContain('rejectionsOther="1"');
+    assertContractShape(res.lines);
+  });
+
+  test("passes the budget when a mapped client-error rejection carries a 404 status", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: mappedClientErrorPair(404) }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(0);
+    expect(budgetVerdictValue(res.lines)).toBe("PASS");
+    const logs = res.lines.find((l) => l.startsWith(PREFIX + "logs "));
+    expect(logs).toContain('malformed="0"');
+    const counts = res.lines.find((l) => l.startsWith(PREFIX + "budget-counts "));
+    expect(counts).toContain('rejectionsOther="1"');
+    assertContractShape(res.lines);
+  });
+
+  test("fails closed on a rejection with neither an integer status nor the rate-limited code", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const bare =
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 10, req: { method: "GET", url: "/api/units" } },
+        LOG_TS_BDD,
+      ) +
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 21, req: { method: "GET", url: "/api/units" } },
+        LOG_TS,
+      ) +
+      pinoLine(30, "request rejected", { reqId: 21, err: { type: "Error", message: "boom" } });
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: bare }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("malformed-records");
+    const logs = res.lines.find((l) => l.startsWith(PREFIX + "logs "));
+    expect(logs).toContain('malformed="1"');
+    assertContractShape(res.lines);
+  });
+
+  test("counts a rejection whose msg carries trailing whitespace as a 429 rejection", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const trailingSpace =
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 10, req: { method: "GET", url: "/api/units" } },
+        LOG_TS_BDD,
+      ) +
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 13, req: { method: "GET", url: "/api/units" } },
+        LOG_TS,
+      ) +
+      pinoLine(30, "request rejected ", {
+        reqId: 13,
+        err: { type: "Error", message: "Rate limit exceeded, retry in 59s", statusCode: 429 },
+      });
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: trailingSpace }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    // framing whitespace must not hide a record from its classification:
+    // the rejection counts as a 429 rejection even with no completion record
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("server-rejections");
+    const counts = res.lines.find((l) => l.startsWith(PREFIX + "budget-counts "));
+    expect(counts).toContain('rejections429="1"');
+    assertContractShape(res.lines);
+  });
+
+  test("fails closed on a truncated json payload line in the api log", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const truncated =
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 10, req: { method: "GET", url: "/api/units" } },
+        LOG_TS_BDD,
+      ) +
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 11, req: { method: "GET", url: "/api/units" } },
+        LOG_TS,
+      ) +
+      `2026-03-01T11:35:00.000Z {"level":30,"msg":"request compl`;
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: truncated }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("malformed-records");
+    const logs = res.lines.find((l) => l.startsWith(PREFIX + "logs "));
+    expect(logs).toContain('nonjson="1"');
+    expect(logs).toContain('malformed="1"');
+    assertContractShape(res.lines);
+  });
+
+  test("classifies a completion whose msg carries trailing whitespace, and its 429 with it", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const trailingSpace =
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 10, req: { method: "GET", url: "/api/units" } },
+        LOG_TS_BDD,
+      ) +
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 12, req: { method: "GET", url: "/api/units" } },
+        LOG_TS,
+      ) +
+      pinoLine(30, "request completed ", {
+        reqId: 12,
+        req: { method: "GET", url: "/api/units" },
+        res: { statusCode: 429 },
+        responseTime: 1,
+      });
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: trailingSpace }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    // framing whitespace around the message must not hide the record from
+    // its classification: the completion counts, and its 429 counts as a 429
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("server-429-completions");
+    const logs = res.lines.find((l) => l.startsWith(PREFIX + "logs "));
+    expect(logs).toContain('malformed="0"');
+    const counts = res.lines.find((l) => l.startsWith(PREFIX + "budget-counts "));
+    expect(counts).toContain('completions="1"');
+    expect(counts).toContain('completions429="1"');
+    assertContractShape(res.lines);
+  });
+
+  test("counts a json payload with leading whitespace before a truncated object as malformed", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const indentedTruncated =
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 10, req: { method: "GET", url: "/api/units" } },
+        LOG_TS_BDD,
+      ) +
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 11, req: { method: "GET", url: "/api/units" } },
+        LOG_TS,
+      ) +
+      `2026-03-01T11:35:00.000Z   {"level":30,"msg":"request compl`;
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: indentedTruncated }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    // the trimmed payload looks like JSON but does not parse: counted
+    // fail-closed as malformed, not as a plain non-JSON line
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("malformed-records");
+    const logs = res.lines.find((l) => l.startsWith(PREFIX + "logs "));
+    expect(logs).toContain('malformed="1"');
+    assertContractShape(res.lines);
+  });
+
+  test("counts a plain non-json warning line as nonjson only, never as malformed evidence", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const nodeWarning = "(node:1) [DEP0060] DeprecationWarning: something an operator would see\n";
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() + nodeWarning }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(0);
+    expect(budgetVerdictValue(res.lines)).toBe("PASS");
+    const logs = res.lines.find((l) => l.startsWith(PREFIX + "logs "));
+    expect(logs).toContain('nonjson="2"');
+    expect(logs).toContain('malformed="0"');
+    assertContractShape(res.lines);
+  });
+
+  test("reports incomplete logs before any 429 finding when both are present", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: rejectedRequestLog("req-429-1") }));
+    const original = runner;
+    const overflowing = async (args, opts) => {
+      const result = await original(args, opts);
+      if (isLogs(args)) return { ...result, overflow: true };
+      return result;
+    };
+
+    const res = await finalize([], {
+      recordDir: dir,
+      runner: overflowing,
+      capture: captureFake([]),
+    });
+
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("incomplete-logs");
+    const counts = res.lines.find((l) => l.startsWith(PREFIX + "budget-counts "));
+    expect(counts).toContain('completions429="1"');
+    assertContractShape(res.lines);
+  });
+
+  test("fails the budget when a recorded window holds no request traffic", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    // incoming traffic only inside the bdd window: the spec window stays empty
+    const bddOnlyTraffic =
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 10, req: { method: "GET", url: "/api/units" } },
+        LOG_TS_BDD,
+      ) +
+      pinoLine(
+        30,
+        "request completed",
+        {
+          reqId: 10,
+          req: { method: "GET", url: "/api/units" },
+          res: { statusCode: 200 },
+          responseTime: 5,
+        },
+        LOG_TS_BDD,
+      );
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: bddOnlyTraffic }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("no-traffic");
+    const traffic = res.lines.filter((l) => l.startsWith(PREFIX + "budget-traffic "));
+    expect(traffic.some((l) => l.includes('name="spec"') && l.includes('incoming="0"'))).toBe(true);
+    assertContractShape(res.lines);
+  });
+
+  test("drops a window with an invalid name from the record read and counts it", async () => {
+    const dir = tmpDir();
+    writeRecordFile(
+      dir,
+      baseRecord({
+        windows: [
+          ...baseRecord().windows,
+          { name: "Bogus!", startUtc: LOG_TS_BDD, endUtc: LOG_TS, exitCode: 0 },
+        ],
+      }),
+    );
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    // the hostile name never reaches a budget-window line, and the drop is
+    // counted on its own fixed line
+    const windowNames = res.lines
+      .filter((l) => l.startsWith(PREFIX + "budget-window "))
+      .map((l) => l.match(/name="([^"]*)"/)?.[1]);
+    expect(windowNames).toEqual(["bdd", "spec"]);
+    expect(res.lines.some((l) => l.startsWith(PREFIX + "budget-window-invalid "))).toBe(true);
+    expect(res.lines.find((l) => l.startsWith(PREFIX + "budget-window-invalid "))).toContain(
+      'count="1"',
+    );
+    // the valid windows still pass the gate untouched
+    expect(res.exitCode).toBe(0);
+    expect(budgetVerdictValue(res.lines)).toBe("PASS");
+    assertContractShape(res.lines);
+  });
+
+  test("rejects a duplicated suite window as window-duplicate", async () => {
+    const dir = tmpDir();
+    writeRecordFile(
+      dir,
+      baseRecord({
+        windows: [
+          ...baseRecord().windows,
+          {
+            name: "bdd",
+            startUtc: "2026-03-01T11:36:00.000Z",
+            endUtc: "2026-03-01T11:38:00.000Z",
+            exitCode: 0,
+          },
+        ],
+      }),
+    );
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("window-duplicate");
+    const coverage = res.lines.find((l) => l.startsWith(PREFIX + "budget-coverage "));
+    expect(coverage).toContain('status="duplicate"');
+    const duplicate = res.lines.find((l) => l.startsWith(PREFIX + "budget-window-duplicate "));
+    expect(duplicate).toContain('count="1"');
+    assertContractShape(res.lines);
+  });
+
+  test("rejects a window whose start equals its end as window-invalid", async () => {
+    const dir = tmpDir();
+    writeRecordFile(
+      dir,
+      baseRecord({
+        windows: [
+          baseRecord().windows[0],
+          { name: "spec", startUtc: LOG_TS_BDD, endUtc: LOG_TS_BDD, exitCode: 0 },
+        ],
+      }),
+    );
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("window-invalid");
+    const coverage = res.lines.find((l) => l.startsWith(PREFIX + "budget-coverage "));
+    expect(coverage).toContain('status="invalid"');
+    assertContractShape(res.lines);
+  });
+
+  test("a record holding fifty windows still attributes traffic to at most the two expected ranges", async () => {
+    const dir = tmpDir();
+    const filler = Array.from({ length: 48 }, (_, i) => ({
+      name: `w${i}`,
+      startUtc: "2026-03-01T11:36:00.000Z",
+      endUtc: "2026-03-01T11:37:00.000Z",
+      exitCode: 0,
+    }));
+    writeRecordFile(dir, baseRecord({ windows: [...baseRecord().windows, ...filler] }));
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    // the scan's traffic map holds only the expected suites, and the two
+    // real windows keep their own traffic — the 48 extra record entries
+    // never multiply the per-line attribution work
+    const traffic = res.lines.filter((l) => l.startsWith(PREFIX + "budget-traffic "));
+    expect(traffic).toHaveLength(2);
+    expect(traffic.some((l) => l.includes('name="bdd"') && l.includes('incoming="1"'))).toBe(true);
+    expect(traffic.some((l) => l.includes('name="spec"') && l.includes('incoming="1"'))).toBe(true);
+    expect(res.exitCode).toBe(0);
+    expect(budgetVerdictValue(res.lines)).toBe("PASS");
+    assertContractShape(res.lines);
+  });
+
+  test("caps the budget-window lines at the sample cap and counts the omitted remainder", async () => {
+    const dir = tmpDir();
+    const filler = Array.from({ length: 25 }, (_, i) => ({
+      name: `w${i}`,
+      startUtc: "2026-03-01T11:36:00.000Z",
+      endUtc: "2026-03-01T11:37:00.000Z",
+      exitCode: 0,
+    }));
+    writeRecordFile(dir, baseRecord({ windows: filler }));
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    const windowLines = res.lines.filter((l) => l.startsWith(PREFIX + "budget-window "));
+    expect(windowLines).toHaveLength(20);
+    const omitted = res.lines.find((l) => l.startsWith(PREFIX + "budget-window-omitted "));
+    expect(omitted).toContain('count="5"');
+    assertContractShape(res.lines);
+  });
+
+  test("rejects a helper http row without a status as an invalid spool line", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, HELPER_FAILURES_FILE), helperFailureLine({ status: null }));
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("helper-lines-invalid");
+    const helpers = res.lines.find((l) => l.startsWith(PREFIX + "budget-helpers "));
+    expect(helpers).toContain('invalid="1"');
+    const counts = res.lines.find((l) => l.startsWith(PREFIX + "budget-counts "));
+    expect(counts).toContain('helperFailures="0"');
+    assertContractShape(res.lines);
+  });
+
+  test("rejects a helper connection row that carries a status as an invalid spool line", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(
+      path.join(dir, HELPER_FAILURES_FILE),
+      helperFailureLine({ class: "connection", status: 429 }),
+    );
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("helper-lines-invalid");
+    const helpers = res.lines.find((l) => l.startsWith(PREFIX + "budget-helpers "));
+    expect(helpers).toContain('invalid="1"');
+    const counts = res.lines.find((l) => l.startsWith(PREFIX + "budget-counts "));
+    expect(counts).toContain('helperConnection="0"');
+    assertContractShape(res.lines);
+  });
+
+  test("rejects a helper connection row whose status is a non-integer number", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(
+      path.join(dir, HELPER_FAILURES_FILE),
+      helperFailureLine({ class: "connection", status: 200.5 }),
+    );
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    // a connection row is valid only when the status is literally absent:
+    // a present-but-non-integer value makes the whole line invalid
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("helper-lines-invalid");
+    const helpers = res.lines.find((l) => l.startsWith(PREFIX + "budget-helpers "));
+    expect(helpers).toContain('invalid="1"');
+    const counts = res.lines.find((l) => l.startsWith(PREFIX + "budget-counts "));
+    expect(counts).toContain('helperConnection="0"');
+    assertContractShape(res.lines);
+  });
+
+  test("rejects a helper connection row whose status is a string", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(
+      path.join(dir, HELPER_FAILURES_FILE),
+      helperFailureLine({ class: "connection", status: "429" }),
+    );
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("helper-lines-invalid");
+    const helpers = res.lines.find((l) => l.startsWith(PREFIX + "budget-helpers "));
+    expect(helpers).toContain('invalid="1"');
+    const counts = res.lines.find((l) => l.startsWith(PREFIX + "budget-counts "));
+    expect(counts).toContain('helperConnection="0"');
+    assertContractShape(res.lines);
+  });
+
+  test("counts a helper connection row without any status field as a valid connection failure", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(
+      path.join(dir, HELPER_FAILURES_FILE),
+      helperFailureLine({ class: "connection", status: undefined }),
+    );
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(0);
+    expect(budgetVerdictValue(res.lines)).toBe("PASS");
+    const helpers = res.lines.find((l) => l.startsWith(PREFIX + "budget-helpers "));
+    expect(helpers).toContain('invalid="0"');
+    const counts = res.lines.find((l) => l.startsWith(PREFIX + "budget-counts "));
+    expect(counts).toContain('helperConnection="1"');
+    assertContractShape(res.lines);
+  });
+
+  test("caps each log histogram at a thousand entries total while the counts still sum to the scan", () => {
+    const traffic =
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 10, req: { method: "GET", url: "/api/units" } },
+        LOG_TS_BDD,
+      ) + pinoLine(30, "server listening", { reqId: 1 });
+    const distinctMsgs = Array.from({ length: 5000 }, (_, i) =>
+      pinoLine(30, `unique message ${i}`, { reqId: 100 + i }),
+    ).join("");
+    const scan = scanLogText(traffic + distinctMsgs);
+
+    // the cardinality cap holds on every histogram: ordinary keys plus the
+    // fixed overflow key never exceed a thousand entries in the map itself
+    expect(scan.msgCounts.size).toBeLessThanOrEqual(1000);
+    expect(scan.levelCounts.size).toBeLessThanOrEqual(1000);
+    expect(scan.statusCounts.size).toBeLessThanOrEqual(1000);
+    // and the counts never lose a line: everything counted somewhere
+    let msgSum = 0;
+    for (const n of scan.msgCounts.values()) msgSum += n;
+    expect(msgSum).toBe(scan.structuredCount);
+    expect(scan.totalLines).toBe(5002);
+  });
+
+  test("counts RFC3339Nano docker timestamps toward the window they fall in", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    // Docker's log encoder prints RFC3339Nano timestamps: a 9-digit fraction,
+    // and a fraction trimmed of its trailing zeros — both must reach the
+    // window traffic the budget gate counts
+    const nanoTraffic =
+      `2026-03-01T11:35:00.123456789Z ${JSON.stringify({
+        level: 30,
+        msg: "incoming request",
+        reqId: 30,
+        req: { method: "GET", url: "/api/units" },
+      })}\n` +
+      `2026-03-01T11:33:00.5Z ${JSON.stringify({
+        level: 30,
+        msg: "incoming request",
+        reqId: 31,
+        req: { method: "GET", url: "/api/units" },
+      })}\n`;
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() + nanoTraffic }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    const traffic = res.lines.filter((l) => l.startsWith(PREFIX + "budget-traffic "));
+    expect(traffic.some((l) => l.includes('name="bdd"') && l.includes('incoming="2"'))).toBe(true);
+    expect(traffic.some((l) => l.includes('name="spec"') && l.includes('incoming="2"'))).toBe(true);
+    expect(res.exitCode).toBe(0);
+    expect(budgetVerdictValue(res.lines)).toBe("PASS");
+    assertContractShape(res.lines);
+  });
+
+  test("reports the diagnostic mode without enforcement while the stability verdict still governs", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, HELPER_FAILURES_FILE), helperFailureLine());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: rejectedRequestLog("req-429-1") }));
+
+    const res = await finalize(["--mode", "default-budget"], {
+      recordDir: dir,
+      runner,
+      capture: captureFake([]),
+    });
+
+    // rejections are reported, never enforced: the exit follows stability only
+    expect(res.exitCode).toBe(0);
+    expect(verdictValue(res.lines)).toBe("PASS");
+    expect(budgetVerdictValue(res.lines)).toBe("REPORTED");
+    expect(budgetReasonValue(res.lines)).toBe("diagnostic-mode");
+    const counts = res.lines.find((l) => l.startsWith(PREFIX + "budget-counts "));
+    expect(counts).toContain('completions429="1"');
+    expect(counts).toContain('helper429="1"');
+    // 429 findings are never incompleteness: the diagnostic verdict carries
+    // no problems= list when only rate-limit findings are present
+    const budget = res.lines.find((l) => l.startsWith(PREFIX + "budget-verdict "));
+    expect(budget).toContain('complete="true"');
+    expect(budget).not.toContain("problems=");
+    assertContractShape(res.lines);
+  });
+
+  test("the diagnostic mode still reports partial sources as incomplete instead of a clean report", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+    const original = runner;
+    const overflowing = async (args, opts) => {
+      const result = await original(args, opts);
+      if (isLogs(args)) return { ...result, overflow: true };
+      return result;
+    };
+
+    const res = await finalize(["--mode", "default-budget"], {
+      recordDir: dir,
+      runner: overflowing,
+      capture: captureFake([]),
+    });
+
+    // the truncated log source makes the diagnostic counts partial: the
+    // REPORTED verdict must carry that fact, and the exit still follows
+    // stability alone (PASS here, so the job exits zero)
+    expect(res.exitCode).toBe(0);
+    expect(verdictValue(res.lines)).toBe("PASS");
+    const budget = res.lines.find((l) => l.startsWith(PREFIX + "budget-verdict "));
+    expect(budget).toContain("REPORTED");
+    expect(budget).toContain("reason=");
+    expect(budget).toContain('complete="false"');
+    expect(budget).toContain('problems="incomplete-logs"');
+    assertContractShape(res.lines);
+  });
+
+  test("the diagnostic mode reports a clean evidence set as complete", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize(["--mode", "default-budget"], {
+      recordDir: dir,
+      runner,
+      capture: captureFake([]),
+    });
+
+    expect(res.exitCode).toBe(0);
+    const budget = res.lines.find((l) => l.startsWith(PREFIX + "budget-verdict "));
+    expect(budget).toContain("REPORTED");
+    expect(budget).toContain('complete="true"');
+    expect(budget).not.toContain("problems=");
+    assertContractShape(res.lines);
+  });
+
+  test("still fails unstable in the diagnostic mode", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ boot: { ...baseRecord().boot, restartCount: 1 } }));
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize(["--mode", "default-budget"], {
+      recordDir: dir,
+      runner,
+      capture: captureFake([]),
+    });
+
+    expect(res.exitCode).toBe(1);
+    expect(verdictValue(res.lines)).toBe("UNSTABLE");
+    expect(budgetVerdictValue(res.lines)).toBe("REPORTED");
+    assertContractShape(res.lines);
+  });
+
+  test("counts invalid helper lines and still reports the readable ones", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(
+      path.join(dir, HELPER_FAILURES_FILE),
+      helperFailureLine({ class: "connection", status: null, requestId: null, limiter: null }) +
+        "not-json-at-all\n" +
+        JSON.stringify({ schema: 2, label: "" }) +
+        "\n",
+    );
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("helper-lines-invalid");
+    const helpers = res.lines.find((l) => l.startsWith(PREFIX + "budget-helpers "));
+    expect(helpers).toContain('invalid="2"');
+    const counts = res.lines.find((l) => l.startsWith(PREFIX + "budget-counts "));
+    expect(counts).toContain('helperFailures="1"');
+    expect(counts).toContain('helperConnection="1"');
+    assertContractShape(res.lines);
+  });
+
+  test("fails closed without reading a symlinked helper failure file", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    const real = path.join(dir, "real-helper.ndjson");
+    writeFileSync(real, helperFailureLine());
+    symlinkSync(real, path.join(dir, HELPER_FAILURES_FILE));
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("helper-failures-incomplete");
+    assertContractShape(res.lines);
+  });
+
+  test("prints only allowlisted quoted fields for hostile helper and log data", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    const hostileLabel = 'card "::error::injected" helper\nsecond line';
+    writeFileSync(
+      path.join(dir, HELPER_FAILURES_FILE),
+      helperFailureLine({
+        label: hostileLabel,
+        requestId: "::warning::forged\nid",
+        limiter: { limit: -5, remaining: "abc", reset: 9999999999, retryAfter: 0 },
+      }),
+    );
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const hostileThrottle =
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: "::error::evil", req: { method: "GET", url: "/api/units?token=x" } },
+        LOG_TS,
+      ) +
+      pinoLine(
+        30,
+        "request completed",
+        {
+          reqId: "::error::evil",
+          req: { method: "GET", url: "/api/units" },
+          res: { statusCode: 429 },
+          responseTime: 1,
+        },
+        LOG_TS,
+      );
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: hostileThrottle }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    assertContractShape(res.lines);
+    const evidence = res.lines.join("\n");
+    // the hostile request id never validated, so nothing joined or echoed
+    expect(evidence).not.toContain("::warning::forged");
+    expect(evidence).toContain('requestId="none"');
+    expect(evidence).toContain('serverMatch="none"');
+    // only validated limiter numerics survive: negatives, words and overflow
+    // sized values are dropped
+    const helper = res.lines.find((l) => l.startsWith(PREFIX + "budget-helper "));
+    expect(helper).not.toContain("limiterLimit=");
+    expect(helper).not.toContain("limiterRemaining=");
+    expect(helper).not.toContain("limiterReset=");
+    expect(helper).toContain('limiterRetryAfter="0"');
+    // the hostile label is printed only inside a quoted, escaped value
+    const helperLine = res.lines.find((l) => l.startsWith(PREFIX + "budget-helper "));
+    expect(helperLine).toContain('label="card \\"::error::injected\\" helper\\nsecond line"');
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(res.lines.every((l) => !l.startsWith("::"))).toBe(true);
+  });
+
+  test("emits the budget evidence before the stability verdict and the cleanup line", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    const budgetIndex = res.lines.findIndex((l) => l.startsWith(PREFIX + "budget-verdict "));
+    const verdictIndex = res.lines.findIndex((l) => l.startsWith(PREFIX + "verdict "));
+    const cleanupIndex = res.lines.findIndex((l) => l.startsWith(PREFIX + "cleanup-status "));
+    expect(budgetIndex).toBeGreaterThanOrEqual(0);
+    expect(budgetIndex).toBeLessThan(verdictIndex);
+    expect(verdictIndex).toBeLessThan(cleanupIndex);
+    assertContractShape(res.lines);
+  });
+
+  test("marks the budget not applicable when no boot was attempted", async () => {
+    const dir = tmpDir();
+    writeRecordFile(
+      dir,
+      baseRecord({ bootAttempted: false, boot: null, capturePid: undefined, windows: [] }),
+    );
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ psStdout: "" }));
+
+    const res = await finalize([], { recordDir: dir, runner, capture: captureFake([]) });
+
+    expect(res.exitCode).toBe(0);
+    expect(verdictValue(res.lines)).toBe("NOT_ATTEMPTED");
+    expect(budgetLine(res.lines)).toBe(`${PREFIX}budget-verdict not-applicable`);
     assertContractShape(res.lines);
   });
 });

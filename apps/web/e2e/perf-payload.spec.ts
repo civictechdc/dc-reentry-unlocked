@@ -1,12 +1,14 @@
-import http from "node:http";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { expect, test } from "@playwright/test";
+import { directApiFetch, fetchWireHead, type WireHead } from "./helpers/direct-fetch.ts";
 
 /**
  * Performance envelope measurement for the units payload — measured ON THE
  * WIRE with compression active (user decision 2026-10-29) plus the
- * uncompressed body recorded as the baseline. Raw bytes via node:http
- * (Playwright's fixture auto-decodes). Numbers are logged and attached.
+ * uncompressed body recorded as the baseline. The wire measurement rides
+ * the shared direct-fetch helper's raw node:http entry (Playwright's
+ * fixture auto-decodes; the helper keeps raw bytes, one-attempt semantics,
+ * and classified failures). Numbers are logged and attached.
  *
  * Budget semantics: warnings above targets are logged, not failed (see
  * docs/perf-notes.md); the hard bounds catch only gross churn.
@@ -21,51 +23,54 @@ interface WireMeasurement {
 }
 
 /**
- * Raw socket measurement: `accept` governs what the server sends back.
- * `bytesOnWire` counts the encoded BODY chunks only — response headers
- * (content-length framing) are excluded.
+ * Raw socket measurement: `accept-encoding` governs what the server sends
+ * back. `bytesOnWire` counts the encoded BODY chunks only — response
+ * headers (content-length framing) are excluded. The transport, the
+ * no-retry contract, and failure classification live in the shared
+ * direct-fetch helper; this wrapper keeps the measurement and the decoding.
+ * A malformed 200 body throws as a decode/parse error, never as a
+ * connection failure.
  */
-function measureWire(accept: string): Promise<WireMeasurement> {
-  return new Promise((resolve, reject) => {
-    const request = http.request(
-      { ...API_ORIGIN, headers: { "accept-encoding": accept } },
-      (response) => {
-        const encoding = response.headers["content-encoding"] ?? "none";
-        const chunks: Buffer[] = [];
-        response.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
-        response.on("end", () => {
-          const encoded = Buffer.concat(chunks);
-          try {
-            const decoded =
-              encoding === "br"
-                ? brotliDecompressSync(encoded)
-                : encoding === "gzip"
-                  ? gunzipSync(encoded)
-                  : encoded;
-            resolve({
-              encoding,
-              bytesOnWire: encoded.length,
-              cards: (JSON.parse(decoded.toString()) as { units: unknown[] }).units.length,
-            });
-          } catch (cause) {
-            reject(cause);
-          }
-        });
-        response.on("error", reject);
-      },
-    );
-    request.end();
+async function measureWire(accept: string): Promise<WireMeasurement> {
+  const head = await fetchWireHead(API_ORIGIN, accept, "wire measurement");
+  const encoded = await collectEncodedBody(head);
+  const decoded =
+    head.encoding === "br"
+      ? brotliDecompressSync(encoded)
+      : head.encoding === "gzip"
+        ? gunzipSync(encoded)
+        : encoded;
+  return {
+    encoding: head.encoding ?? "none",
+    bytesOnWire: encoded.length,
+    cards: (JSON.parse(decoded.toString()) as { units: unknown[] }).units.length,
+  };
+}
+
+/**
+ * Collects the encoded body chunks exactly as the raw socket delivers them
+ * (headers excluded); a mid-transfer socket death surfaces through the
+ * head's transfer guard instead of hanging.
+ */
+function collectEncodedBody(head: WireHead): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  const collected = new Promise<Buffer>((resolve) => {
+    head.stream.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+    head.stream.on("end", () => resolve(Buffer.concat(chunks)));
   });
+  return Promise.race([collected, head.transferFailure]);
 }
 
 test("units payload stays within the per-1000-units budget measured on the wire (compression active)", async ({
   request,
 }) => {
   // uncompressed baseline (recorded honestly for the budget conversation)
-  const uncompressed = await request.get("http://127.0.0.1:3000/units", {
-    headers: { "accept-encoding": "identity" },
-  });
-  expect(uncompressed.ok()).toBeTruthy();
+  const uncompressed = await directApiFetch(
+    request,
+    "http://127.0.0.1:3000/units",
+    "payload identity",
+    { "accept-encoding": "identity" },
+  );
   const uncompressedBytes = (await uncompressed.body()).byteLength;
 
   // compressed wire payload — what consumers actually pay for

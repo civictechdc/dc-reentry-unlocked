@@ -15,6 +15,7 @@ import {
   parsePinPoints,
   unitBehindFirstCard,
 } from "./steps/map.steps.ts";
+import { directApiFetch } from "./helpers/direct-fetch.ts";
 
 /**
  * Canvas click/tap dismissal proofs. A canvas click that lands on NO pin
@@ -87,15 +88,7 @@ async function threeDistinctPinCards(page: Page): Promise<{
   second: { index: number; unit: ListedUnit };
   third: { index: number; unit: ListedUnit };
 }> {
-  // The compose API can restart under matrix load; a bounded retry rides
-  // out the restart window without masking a genuinely down API (still
-  // fails loudly after the last attempt).
-  let response = await page.request.get(`${API_BASE}/units`);
-  for (let attempt = 1; !response.ok() && attempt < 3; attempt++) {
-    await page.waitForTimeout(2_000);
-    response = await page.request.get(`${API_BASE}/units`);
-  }
-  expect(response.ok(), "the units endpoint answers for the card helper").toBeTruthy();
+  const response = await directApiFetch(page.request, `${API_BASE}/units`, "card helper");
   const { units } = (await response.json()) as { units: ListedUnit[] };
   const cards = page.getByRole("article");
   const cardCount = await cards.count();

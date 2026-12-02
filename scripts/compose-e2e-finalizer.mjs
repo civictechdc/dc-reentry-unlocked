@@ -20,18 +20,42 @@
  *              an overflow marker, exits at its `--until` expiry, and polls
  *              for the stop file, killing its child and recording the final
  *              status (`started | stopped | expired | overflow | failed`).
+ * - workload:  runs one e2e suite under a recorded UTC window. Everything
+ *              after `--` is the child argv, run verbatim with inherited
+ *              stdio and no deadline. The window start is recorded and
+ *              printed immediately before the spawn and the window end
+ *              (with exit code, or signal when signal-killed) immediately
+ *              after the child returns — including nonzero exits, which are
+ *              propagated unchanged. The child gets one added environment
+ *              variable, `COMPOSE_E2E_HELPER_FAILURES`: the job-local file
+ *              the e2e helpers append one sanitized structured line to per
+ *              failed direct fetch. A missing or unwritable record never
+ *              blocks or masks the workload.
  * - finalize:  meant for an `if: always()` step. Streams collected evidence
  *              (final compose ps, per-container inspect facts, lifecycle
  *              events, API request logs) to stdout line by line as it is
  *              produced, computes the fail-closed stability verdict
  *              (PASS / UNSTABLE / INCONCLUSIVE / NOT_ATTEMPTED), and tears
  *              the Compose stack down last in a finally block, reporting
- *              cleanup separately from the verdict.
+ *              cleanup separately from the verdict. Finalize also proves
+ *              the request-rate budget from the full API request window:
+ *              it counts every collected server log line (not a display
+ *              sample), classifies incoming requests, 429 completions and
+ *              rate-limit rejection records, joins them by request id,
+ *              reads the helper-failure spool, checks that each recorded
+ *              suite window holds observable traffic, and prints coverage,
+ *              counts and sanitized matched records before a
+ *              budget-verdict line. Missing, truncated or unparsable
+ *              sources fail the budget closed instead of counting as
+ *              clean.
  *
- * Modes for finalize: "matrix" (default) runs the real finalize path;
- * "finalizer-self-test" runs a built-in fixture with fixed restart evidence
- * and never touches Docker. Unknown modes are rejected without echoing the
- * value.
+ * Modes for finalize: "matrix" (default) runs the real finalize path with
+ * the budget gate enforced; "default-budget" runs the same evidence with a
+ * deliberately reduced request budget for diagnosis — every count and
+ * correlation is still printed, but rejections never change the exit and a
+ * diagnostic run never counts as acceptance; "finalizer-self-test" runs a
+ * built-in fixture with fixed restart evidence and never touches Docker.
+ * Unknown modes are rejected without echoing the value.
  *
  * Output contract: every stdout line starts with "compose-finalizer " and is
  * streamed the moment it is produced through the sink. Every data-derived
@@ -47,6 +71,7 @@ import {
   closeSync,
   constants as fsConstants,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -77,11 +102,43 @@ const EVIDENCE_DEADLINE_MS = 75000;
 const EVIDENCE_MIN_REMAIN_MS = 1000;
 const CLEANUP_BUDGET_MS = 45000;
 const LOG_CAP_BYTES = 32 * 1024 * 1024;
-const LOG_LINE_CAP = 200000;
 const EVENTS_FILE_CAP_BYTES = 8 * 1024 * 1024;
 const RECORD_FILE_CAP_BYTES = 1024 * 1024;
+const HELPER_FAILURES_FILE = "helper-failures.ndjson";
+const HELPER_FAILURES_CAP_BYTES = 1024 * 1024;
+const HELPER_FAILURES_ENV = "COMPOSE_E2E_HELPER_FAILURES";
+const WINDOW_NAME_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+const EXPECTED_WINDOWS = ["bdd", "spec"];
+const BUDGET_SAMPLE_CAP = 20;
+const HELPER_CODE_PATTERN = /^[A-Z][A-Z0-9_]{0,40}$/;
+const BUDGET_PROBLEMS = {
+  INCOMPLETE_LOGS: "incomplete-logs",
+  MALFORMED_RECORDS: "malformed-records",
+  WINDOW_GAP: "window-gap",
+  WINDOW_INVALID: "window-invalid",
+  WINDOW_DUPLICATE: "window-duplicate",
+  WINDOW_INTERRUPTED: "window-interrupted",
+  WINDOW_SKIPPED: "window-skipped-after-failure",
+  NO_TRAFFIC: "no-traffic",
+  SERVER_429: "server-429-completions",
+  SERVER_REJECTIONS: "server-rejections",
+  HELPER_429: "helper-429",
+  HELPER_INCOMPLETE: "helper-failures-incomplete",
+  HELPER_INVALID: "helper-lines-invalid",
+};
+const HELPER_CLASSES = ["http", "connection", "body-transfer"];
 const JOB_KEY_PATTERN = /^[A-Za-z0-9-]{0,64}$/;
 const REQ_ID_PATTERN = /^[A-Za-z0-9-]{1,64}$/;
+// a serialized err.code counts as the rate-limited rejection variant only
+// when it matches this plain lowercase-word shape
+const RATE_LIMITED_CODE_PATTERN = /^[a-z-]{1,40}$/;
+const RATE_LIMITED_CODE = "rate-limited";
+// histogram cardinality cap: past this many ORDINARY distinct keys every
+// further value counts into the fixed overflow key, so a hostile or broken
+// log cannot grow the maps unbounded — the map never holds more than 1000
+// entries including `overflow` itself
+const HISTOGRAM_KEY_CAP = 999;
+const HISTOGRAM_OVERFLOW_KEY = "overflow";
 const FULL_ID_PATTERN = /^[0-9a-f]{64}$/;
 const SERVICE_PATTERN = /^[a-z0-9][a-z0-9_-]*$/;
 const ISO_UTC_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$/;
@@ -110,12 +167,13 @@ const VERDICTS = {
   INCONCLUSIVE: "INCONCLUSIVE",
   NOT_ATTEMPTED: "NOT_ATTEMPTED",
 };
-const PHASES = ["setup", "up", "checkpoint", "finalize", "capture"];
+const PHASES = ["setup", "up", "checkpoint", "workload", "finalize", "capture"];
 const COMMON_FLAGS = { "--project": true, "--service": true, "--record": true };
 const PHASE_FLAGS = {
   setup: COMMON_FLAGS,
   up: COMMON_FLAGS,
   checkpoint: COMMON_FLAGS,
+  workload: { ...COMMON_FLAGS, "--name": true },
   finalize: { ...COMMON_FLAGS, "--mode": true },
   capture: { ...COMMON_FLAGS, "--until": true },
 };
@@ -125,19 +183,41 @@ const PHASE_FLAGS = {
 // ---------------------------------------------------------------------------
 
 const UNICODE_FORGEABLE =
-  /[\u007f\u0080-\u009f\u061c\u2028\u2029\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u{feff}]/gu;
+  /[\u007f\u0080-\u009f\u061c\u2028\u2029\u200b-\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060-\u2064\u2066\u2067\u2068\u2069\u{e0000}-\u{e007f}\u{feff}]/gu;
+
+const LEGACY_WORKFLOW_COMMAND = "##[";
+const NEUTERED_WORKFLOW_COMMAND = "#\\u005b[";
+
+/**
+ * Escapes one forgeable Unicode character as JSON escape text; a
+ * supplementary code point escapes as its real surrogate pair
+ * (U+E0041 -> \udb40\udc41), never a 5-hex pseudo-escape.
+ */
+function escapeForgeableCodePoint(ch) {
+  const codePoint = ch.codePointAt(0);
+  if (codePoint > 0xffff) {
+    const high = Math.floor((codePoint - 0x10000) / 0x400) + 0xd800;
+    const low = ((codePoint - 0x10000) % 0x400) + 0xdc00;
+    return `\\u${high.toString(16).padStart(4, "0")}\\u${low.toString(16).padStart(4, "0")}`;
+  }
+  return `\\u${codePoint.toString(16).padStart(4, "0")}`;
+}
 
 /**
  * JSON-quotes a value so spaces inside it cannot forge extra tokens on the
  * line, and escapes bidirectional/invisible/control Unicode characters JSON
- * leaves bare (U+007F, U+0080..U+009F, U+061C, U+2028, U+2029, U+200E,
- * U+200F, U+202A..U+202E, U+2066..U+2069, U+FEFF).
+ * leaves bare (U+007F, U+0080..U+009F, U+061C, U+2028, U+2029, U+200B..
+ * U+200D, U+200E, U+200F, U+202A..U+202E, U+2060..U+2064, U+2066..U+2069,
+ * the Unicode tag range U+E0000..U+E007F, U+FEFF). The legacy `##[`
+ * workflow-command marker — parsed by CI runners ANYWHERE in a printed
+ * line — is neutralized to literal escape text, so no emitted line holds
+ * it; the 2000-character cap trims the tail only, so it can never
+ * re-create the marker either.
  */
 function q(value) {
-  return JSON.stringify(String(value)).replace(
-    UNICODE_FORGEABLE,
-    (ch) => `\\u${ch.codePointAt(0).toString(16).padStart(4, "0")}`,
-  );
+  return JSON.stringify(String(value))
+    .replace(UNICODE_FORGEABLE, escapeForgeableCodePoint)
+    .replaceAll(LEGACY_WORKFLOW_COMMAND, NEUTERED_WORKFLOW_COMMAND);
 }
 
 const defaultSink = (line) => writeSync(1, `${line}\n`);
@@ -192,17 +272,22 @@ function pidAlive(pid) {
  * deadline exists the child is spawned in its own process group
  * (`detached`) so a deadline kill reaches the whole tree — the compose
  * plugin runs as a grandchild of the `docker` binary. Returns
- * { code, stdout, stderr, timedOut, overflow } and never throws.
+ * { code, stdout, stderr, timedOut, overflow, signal } and never throws.
  * `deadlineMs: null` runs without a deadline (the CI job timeout bounds it
  * instead) and stays in the caller's process group — `compose up` inherits
  * stdio there, so a detached group would detach it from the job's signal
- * handling for no benefit.
+ * handling for no benefit. `opts.env` adds variables on top of the
+ * inherited environment; `opts.forwardSignals` re-sends SIGINT/SIGTERM to
+ * the child when the runner process itself receives them (a CI signal
+ * reaches the shared process group anyway; this covers a signal aimed only
+ * at this process) and the close event still records the end state.
  */
 export function defaultRunner(args, opts = {}) {
   const deadlineMs =
     opts.deadlineMs === null ? null : Number.isInteger(opts.deadlineMs) ? opts.deadlineMs : 15000;
   const maxBytes = Number.isInteger(opts.maxBytes) ? opts.maxBytes : 1024 * 1024;
   const inheritStdio = opts.inheritStdio === true;
+  const childEnv = opts.env === undefined ? undefined : { ...process.env, ...opts.env };
   return new Promise((resolve) => {
     let child;
     try {
@@ -210,6 +295,7 @@ export function defaultRunner(args, opts = {}) {
         shell: false,
         detached: deadlineMs !== null,
         stdio: inheritStdio ? "inherit" : ["ignore", "pipe", "pipe"],
+        ...(childEnv === undefined ? {} : { env: childEnv }),
       });
     } catch (err) {
       resolve({
@@ -218,6 +304,7 @@ export function defaultRunner(args, opts = {}) {
         stderr: "",
         timedOut: false,
         overflow: false,
+        signal: null,
         errorCode: errorCode(err),
       });
       return;
@@ -235,8 +322,23 @@ export function defaultRunner(args, opts = {}) {
     const settle = (value) => {
       if (settled) return;
       settled = true;
+      // the forwarders are per-child: remove them here so no signal
+      // listener lingers on the runner process after the child closes
+      if (opts.forwardSignals === true) {
+        process.off("SIGINT", forwardSignal);
+        process.off("SIGTERM", forwardSignal);
+      }
       resolve(value);
     };
+    const forwardSignal = (signal) => {
+      try {
+        child.kill(signal);
+      } catch {}
+    };
+    if (opts.forwardSignals === true) {
+      process.once("SIGINT", forwardSignal);
+      process.once("SIGTERM", forwardSignal);
+    }
     if (deadlineMs !== null) {
       timer = defaultClock.setTimeout(() => {
         timedOut = true;
@@ -255,6 +357,7 @@ export function defaultRunner(args, opts = {}) {
               stderr,
               timedOut: true,
               overflow,
+              signal: null,
               ...(spawnErrorCode ? { errorCode: spawnErrorCode } : {}),
             }),
           2000,
@@ -274,7 +377,7 @@ export function defaultRunner(args, opts = {}) {
     child.on("error", (err) => {
       spawnErrorCode = errorCode(err);
     });
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
       if (timer !== null) defaultClock.clearTimeout(timer);
       if (fallbackTimer !== null) defaultClock.clearTimeout(fallbackTimer);
       settle({
@@ -283,6 +386,7 @@ export function defaultRunner(args, opts = {}) {
         stderr,
         timedOut,
         overflow,
+        signal: typeof signal === "string" ? signal : null,
         ...(spawnErrorCode ? { errorCode: spawnErrorCode } : {}),
       });
     });
@@ -493,11 +597,18 @@ function readCaptureStatus(recordDir) {
  * final-component symlink (O_NOFOLLOW) yields an fd whose fstat shows a
  * regular file, "irregular" for a symlink, FIFO or anything else, "absent"
  * when the path does not exist. The check holds the fd itself, so nothing
- * can swap the path between this check and a read of the same open. Callers
- * must not read an irregular file.
+ * can swap the path between this check and a read of the same open, and the
+ * fd is closed before returning so repeated checks never leak descriptors.
+ * Callers must not read an irregular file.
  */
-function recordFileKind(recordDir, name) {
-  return openRecordDirFile(path.join(recordDir, name)).state;
+export function recordFileKind(recordDir, name) {
+  const opened = openRecordDirFile(path.join(recordDir, name));
+  if (opened.fd !== null) {
+    try {
+      closeSync(opened.fd);
+    } catch {}
+  }
+  return opened.state;
 }
 
 // ---------------------------------------------------------------------------
@@ -726,9 +837,22 @@ export async function runPhase(phase, argv, deps = {}) {
     return { exitCode: 2, lines: out.lines };
   }
   const env = deps.env ?? process.env;
-  let flags;
+  // the workload phase carries the child argv after `--`: the head is parsed
+  // here so --record/--project/--service resolve before dispatch, and the
+  // tail is passed verbatim, never flag-parsed
+  let flags = {};
+  let childArgv = [];
   try {
-    flags = parseFlags(Array.isArray(argv) ? argv : [], PHASE_FLAGS[phase]);
+    if (phase === "workload") {
+      const raw = Array.isArray(argv) ? argv : [];
+      const separator = raw.indexOf("--");
+      if (separator !== -1) {
+        flags = parseFlags(raw.slice(0, separator), PHASE_FLAGS.workload);
+        childArgv = raw.slice(separator + 1);
+      }
+    } else {
+      flags = parseFlags(Array.isArray(argv) ? argv : [], PHASE_FLAGS[phase]);
+    }
   } catch {
     out.emit("usage-error", "unknown-flag");
     return { exitCode: 2, lines: out.lines };
@@ -742,6 +866,8 @@ export async function runPhase(phase, argv, deps = {}) {
     flags,
     env,
     recordDir,
+    argv: Array.isArray(argv) ? argv : [],
+    childArgv,
     runner: deps.runner ?? defaultRunner,
     clock: deps.clock ?? defaultClock,
     now: deps.now ?? defaultNow,
@@ -750,6 +876,7 @@ export async function runPhase(phase, argv, deps = {}) {
   if (phase === "setup") return runSetup(ctx);
   if (phase === "up") return runUp(ctx);
   if (phase === "checkpoint") return runCheckpoint(ctx);
+  if (phase === "workload") return runWorkload(ctx);
   if (phase === "capture") return runCapture(ctx);
   return runFinalize(ctx);
 }
@@ -757,6 +884,16 @@ export async function runPhase(phase, argv, deps = {}) {
 async function runSetup(ctx) {
   const { out, flags, env, recordDir, now, capture } = ctx;
   const service = safeName(flags["--service"]) ?? DEFAULT_SERVICE;
+
+  // a symlink planted at the record path must never redirect setup's
+  // writes into a victim directory: replace the link with a real
+  // mode-0700 directory before anything is written
+  try {
+    if (lstatSync(recordDir).isSymbolicLink()) {
+      rmSync(recordDir);
+      mkdirSync(recordDir, { recursive: true, mode: 0o700 });
+    }
+  } catch {}
 
   let project = safeName(flags["--project"]);
   if (!project) {
@@ -803,8 +940,17 @@ async function runSetup(ctx) {
     return { exitCode: 0, lines: out.lines };
   }
 
-  // clear stale capture side files from any earlier attempt in this dir
-  for (const name of [CAPTURE_STOP_FILE, CAPTURE_STATUS_FILE, EVENTS_OVERFLOW_FILE]) {
+  // clear stale capture side files from any earlier attempt in this dir —
+  // including the two append targets, so a file planted here before setup
+  // (a symlink, say, from a compromised dependency step) cannot redirect
+  // the spooler's or the helpers' later appends
+  for (const name of [
+    CAPTURE_STOP_FILE,
+    CAPTURE_STATUS_FILE,
+    EVENTS_OVERFLOW_FILE,
+    EVENTS_FILE,
+    HELPER_FAILURES_FILE,
+  ]) {
     try {
       rmSync(path.join(recordDir, name));
     } catch {}
@@ -900,6 +1046,75 @@ async function runCheckpoint(ctx) {
   }
   emitBootCheckpoint(out, boot);
   return { exitCode: 0, lines: out.lines };
+}
+
+/**
+ * The workload wrapper: one e2e suite under a recorded UTC window. The
+ * window name is validated but an invalid name never blocks or masks the
+ * workload — the usage error is printed, nothing is recorded, and the
+ * child still runs with its exit propagated. The child argv after `--` is
+ * passed verbatim: never flag-parsed, never reordered.
+ */
+async function runWorkload(ctx) {
+  const { out, childArgv, recordDir, runner, now } = ctx;
+  if (childArgv.length === 0) {
+    out.emit("usage-error", "missing-child");
+    return { exitCode: 2, lines: out.lines };
+  }
+  const name = typeof ctx.flags["--name"] === "string" ? ctx.flags["--name"] : "";
+  const nameValid = WINDOW_NAME_PATTERN.test(name);
+  if (!nameValid) out.emit("usage-error", "name-invalid");
+
+  const record = nameValid ? readRecord(recordDir) : null;
+  let recordUsable = false;
+  if (nameValid) {
+    if (!record) out.emit("record-missing", `phase=${q("workload")}`);
+    else {
+      if (!Array.isArray(record.windows)) record.windows = [];
+      recordUsable = writeRecordQuiet(recordDir, record);
+      if (!recordUsable) out.emit("record-write-failed", `code=${q("write-failed")}`);
+    }
+  }
+
+  const startUtc = now();
+  let pushedWindow = null;
+  if (recordUsable) {
+    // keep the object reference: the end marker below must land on THIS
+    // run's window, never on an earlier same-named interrupted window the
+    // record may still hold
+    pushedWindow = { name, startUtc };
+    record.windows.push(pushedWindow);
+    recordUsable = writeRecordQuiet(recordDir, record);
+    if (!recordUsable) out.emit("record-write-failed", `code=${q("write-failed")}`);
+  }
+  // streamed before the spawn so the window mark is on stdout even if the
+  // child hangs until the job timeout
+  out.emit("window-start", `name=${q(name)}`, `utc=${q(startUtc)}`);
+
+  const result = await runner(childArgv, {
+    deadlineMs: null,
+    inheritStdio: true,
+    env: { [HELPER_FAILURES_ENV]: path.join(recordDir, HELPER_FAILURES_FILE) },
+    forwardSignals: true,
+  });
+  const exitCode =
+    Number.isInteger(result?.code) && Math.abs(result.code) < 100000 ? result.code : -1;
+  const signal = typeof result?.signal === "string" ? result.signal : null;
+  const endUtc = now();
+  if (recordUsable && pushedWindow) {
+    pushedWindow.endUtc = endUtc;
+    pushedWindow.exitCode = exitCode;
+    if (signal !== null) pushedWindow.signal = signal;
+    writeRecordQuiet(recordDir, record); // best effort; never masks the child's exit code
+  }
+  out.emit(
+    "window-end",
+    `name=${q(name)}`,
+    `utc=${q(endUtc)}`,
+    `exit=${q(String(exitCode))}`,
+    ...(signal !== null ? [`signal=${q(signal)}`] : []),
+  );
+  return { exitCode, lines: out.lines };
 }
 
 // ---------------------------------------------------------------------------
@@ -1299,85 +1514,170 @@ function analyzeAbnormalFinalState({ record, evidence }) {
 }
 
 /**
- * Splits the log text into lines without materializing a full split of a
- * possibly 32 MiB string: at most `cap` lines are collected, scanning with
- * indexOf offsets, and `truncated` reports whether any further line existed.
+ * The one log-scan entry point. Parses EVERY line of the collected log text
+ * in a single pass — counts over the full window, never over a display
+ * sample — while keeping only bounded sample lists for display. The
+ * budget-facing classification (incoming, completions, 429 completions,
+ * rate-limit rejections, per-window traffic, request-id joins) is collected
+ * in the same pass so the budget gate counts what the log analysis counted.
  */
-function boundedLogLines(text, cap) {
-  const lines = [];
+export function scanLogText(text, { windowRanges = [], interestingReqIds = new Set() } = {}) {
+  const scan = {
+    totalLines: 0,
+    structuredCount: 0,
+    nonJsonCount: 0,
+    malformedRecords: 0,
+    levelCounts: new Map(),
+    msgCounts: new Map(),
+    statusCounts: new Map(),
+    warnErrorSample: [],
+    firstSample: [],
+    lastSample: [],
+    incoming: 0,
+    completions: 0,
+    completions429: 0,
+    rejections429: 0,
+    rejectionsOther: 0,
+    completion429ReqIds: new Set(),
+    rejectionReqIds: new Set(),
+    traffic: new Map(windowRanges.map((w) => [w.name, 0])),
+    completion429Sample: [],
+    rejectionSample: [],
+    join: new Map(),
+  };
+  const windowMs = windowRanges.map((w) => ({
+    name: w.name,
+    startMs: Date.parse(w.startUtc),
+    endMs: Date.parse(w.endUtc),
+  }));
   let start = 0;
-  let truncated = false;
-  while (true) {
-    if (lines.length === cap) {
-      truncated = start < text.length;
-      break;
-    }
+  while (start < text.length) {
     const nl = text.indexOf("\n", start);
-    if (nl === -1) {
-      if (start < text.length) lines.push(text.slice(start));
-      break;
+    const line = nl === -1 ? text.slice(start) : text.slice(start, nl);
+    start = nl === -1 ? text.length : nl + 1;
+    if (line.length === 0) continue;
+    scan.totalLines++;
+    const entry = parseLogLine(line);
+    if (!entry.structured) {
+      scan.nonJsonCount++;
+      // a payload that looks like JSON but does not parse is malformed
+      // evidence — counted fail-closed, unlike a plain non-JSON line
+      if (entry.jsonish) scan.malformedRecords++;
+      rememberSample(scan.firstSample, scan.lastSample, entry);
+      continue;
     }
-    lines.push(text.slice(start, nl));
-    start = nl + 1;
+    scan.structuredCount++;
+    rememberSample(scan.firstSample, scan.lastSample, entry);
+    bumpHistogram(scan.levelCounts, entry.level);
+    if (entry.msg) bumpHistogram(scan.msgCounts, entry.msg);
+    if (entry.statusCode !== null) bumpHistogram(scan.statusCounts, String(entry.statusCode));
+    if (entry.level === "warn" || entry.level === "error" || entry.level === "fatal") {
+      if (scan.warnErrorSample.length < 50) scan.warnErrorSample.push(entry);
+    }
+    // budget classification over the same pass; the message compares
+    // trimmed so framing whitespace cannot hide a record from its
+    // classification
+    const msg = entry.msg === null ? null : entry.msg.trim();
+    if (msg === "incoming request" && entry.reqId !== null) {
+      scan.incoming++;
+      // Per-window traffic note: the Compose healthchecks hit /health every
+      // 5 s, so `incoming >= 1` inside a recorded window proves the API log
+      // covered that window — it is not proof of suite traffic by itself.
+      const timeMs = entry.time !== null ? Date.parse(entry.time) : Number.NaN;
+      if (Number.isFinite(timeMs)) {
+        for (const w of windowMs) {
+          if (timeMs >= w.startMs && timeMs <= w.endMs)
+            scan.traffic.set(w.name, (scan.traffic.get(w.name) ?? 0) + 1);
+        }
+      }
+    } else if (msg === "request completed") {
+      // a completion without an integer status is malformed evidence —
+      // counted, never treated as a clean completion
+      if (entry.statusCode === null) {
+        scan.malformedRecords++;
+      } else {
+        scan.completions++;
+        if (entry.statusCode === 429) {
+          scan.completions429++;
+          if (entry.reqId !== null) scan.completion429ReqIds.add(entry.reqId);
+          if (scan.completion429Sample.length < BUDGET_SAMPLE_CAP)
+            scan.completion429Sample.push(entry);
+          noteJoin(scan.join, interestingReqIds, entry.reqId, "completion429");
+        }
+      }
+    } else if (msg === "request rejected") {
+      // the app's mapped rejection carries the validated code "rate-limited"
+      // with or without a numeric status: the same 429 rejection either way.
+      // EVERY OTHER integer status is a mapped client error (a 400
+      // validation failure, a 404) and a VALID record — counted
+      // informationally, never a problem. Only a rejection with neither an
+      // integer status nor the validated code is malformed evidence.
+      if (entry.errStatusCode === 429 || entry.errCode === RATE_LIMITED_CODE) {
+        scan.rejections429++;
+        if (entry.reqId !== null) scan.rejectionReqIds.add(entry.reqId);
+        if (scan.rejectionSample.length < BUDGET_SAMPLE_CAP) scan.rejectionSample.push(entry);
+        noteJoin(scan.join, interestingReqIds, entry.reqId, "rejection");
+      } else if (entry.errStatusCode !== null) {
+        scan.rejectionsOther++;
+      } else {
+        scan.malformedRecords++;
+      }
+    }
   }
-  return { lines, truncated };
+  return scan;
 }
 
-function emitLogAnalysis(out, result, service) {
-  const stdoutText = String(result?.stdout ?? "");
-  const { lines: rawLines, truncated: linesTruncated } = boundedLogLines(stdoutText, LOG_LINE_CAP);
-  const entries = rawLines.map(parseLogLine);
-  const structured = entries.filter((entry) => entry.structured);
-  const nonJson = entries.filter((entry) => !entry.structured);
+/**
+ * Counts one histogram key with a cardinality cap: past the cap every
+ * further distinct value counts into the fixed overflow key, so a hostile
+ * or broken log cannot grow the maps unbounded; the display stays top-N.
+ */
+function bumpHistogram(map, key) {
+  const stored = map.size >= HISTOGRAM_KEY_CAP && !map.has(key) ? HISTOGRAM_OVERFLOW_KEY : key;
+  map.set(stored, (map.get(stored) ?? 0) + 1);
+}
 
+function rememberSample(first, last, entry) {
+  if (first.length < 10) first.push(entry);
+  last.push(entry);
+  if (last.length > 10) last.shift();
+}
+
+function noteJoin(join, interestingReqIds, reqId, flag) {
+  if (reqId === null || !interestingReqIds.has(reqId)) return;
+  const flags = join.get(reqId) ?? { completion429: false, rejection: false };
+  flags[flag] = true;
+  join.set(reqId, flags);
+}
+
+function emitLogAnalysis(out, scan, service, bytes, sourceTruncated) {
   out.emit(
     "logs",
     `service=${q(service)}`,
-    `lines=${q(String(rawLines.length))}`,
-    `bytes=${q(String(Buffer.byteLength(stdoutText)))}`,
-    `structured=${q(String(structured.length))}`,
-    `nonjson=${q(String(nonJson.length))}`,
+    `lines=${q(String(scan.totalLines))}`,
+    `bytes=${q(String(bytes))}`,
+    `structured=${q(String(scan.structuredCount))}`,
+    `nonjson=${q(String(scan.nonJsonCount))}`,
+    `malformed=${q(String(scan.malformedRecords))}`,
   );
-  out.emit(
-    "logs-truncated",
-    `truncated=${q(String(result?.overflow === true || result?.timedOut === true))}`,
-  );
-  out.emit("log-lines-truncated", `truncated=${q(String(linesTruncated))}`);
+  out.emit("logs-truncated", `truncated=${q(String(sourceTruncated))}`);
 
-  const levelCounts = new Map();
-  const msgCounts = new Map();
-  const statusCounts = new Map();
-  for (const entry of structured) {
-    levelCounts.set(entry.level, (levelCounts.get(entry.level) ?? 0) + 1);
-    if (entry.msg) msgCounts.set(entry.msg, (msgCounts.get(entry.msg) ?? 0) + 1);
-    if (entry.statusCode !== null) {
-      statusCounts.set(
-        String(entry.statusCode),
-        (statusCounts.get(String(entry.statusCode)) ?? 0) + 1,
-      );
-    }
-  }
   out.emit(
     "log-levels",
-    ...[...levelCounts.entries()]
+    ...[...scan.levelCounts.entries()]
       .sort((a, b) => (a[0] < b[0] ? -1 : 1))
       .slice(0, 8)
       .map(([level, n]) => `${q(level)}=${q(String(n))}`),
   );
-  for (const [msg, n] of topEntries(msgCounts, 15))
+  for (const [msg, n] of topEntries(scan.msgCounts, 15))
     out.emit("log-msg-count", `count=${q(String(n))}`, `msg=${q(msg)}`);
-  for (const [code, n] of topEntries(statusCounts, 15))
+  for (const [code, n] of topEntries(scan.statusCounts, 15))
     out.emit("log-status-count", `count=${q(String(n))}`, `code=${q(code)}`);
 
-  const warnError = structured.filter(
-    (entry) => entry.level === "warn" || entry.level === "error" || entry.level === "fatal",
-  );
-  out.emit("log-warn-error-count", `count=${q(String(warnError.length))}`);
-  for (const entry of warnError.slice(0, 50))
+  out.emit("log-warn-error-count", `count=${q(String(countWarnError(scan)))}`);
+  for (const entry of scan.warnErrorSample.slice(0, 50))
     out.emit("log-line", `scope=${q("warn-error")}`, ...logEntryFields(entry));
-  const first = entries.slice(0, 10);
-  const last = entries.slice(-10);
-  first.forEach((entry, i) =>
+  scan.firstSample.forEach((entry, i) =>
     out.emit(
       "log-line",
       `scope=${q("first")}`,
@@ -1385,16 +1685,23 @@ function emitLogAnalysis(out, result, service) {
       ...(entry.structured ? logEntryFields(entry) : [`nonjson=${q("true")}`]),
     ),
   );
-  last.forEach((entry, i) =>
+  scan.lastSample.forEach((entry, i) =>
     out.emit(
       "log-line",
       `scope=${q("last")}`,
-      `index=${q(String(entries.length - last.length + i))}`,
+      `index=${q(String(scan.totalLines - scan.lastSample.length + i))}`,
       ...(entry.structured ? logEntryFields(entry) : [`nonjson=${q("true")}`]),
     ),
   );
   // non-JSON lines are counted, never printed: their content is untrusted
-  out.emit("log-nonjson-count", `count=${q(String(nonJson.length))}`);
+  out.emit("log-nonjson-count", `count=${q(String(scan.nonJsonCount))}`);
+}
+
+/** The full warn/error count; the display sample list stays capped. */
+function countWarnError(scan) {
+  let total = 0;
+  for (const level of ["warn", "error", "fatal"]) total += scan.levelCounts.get(level) ?? 0;
+  return total;
 }
 
 function topEntries(map, limit) {
@@ -1416,13 +1723,16 @@ function logEntryFields(entry) {
 function parseLogLine(raw) {
   const cut = raw.indexOf(" ");
   const ts = (cut === -1 ? raw : raw.slice(0, cut)).slice(0, 40);
-  const payload = cut === -1 ? "" : raw.slice(cut + 1);
+  // framing whitespace after the timestamp prefix (a second separator
+  // space, a trailing newline from the log encoder) must not hide a json
+  // payload from its parse or from the jsonish malformed check
+  const payload = (cut === -1 ? "" : raw.slice(cut + 1)).trim();
   let obj = null;
   if (payload.startsWith("{")) {
     const parsed = parseJsonObject(payload);
     if (parsed) obj = parsed;
   }
-  if (!obj) return { structured: false, raw };
+  if (!obj) return { structured: false, raw, jsonish: payload.startsWith("{") };
   const reqId =
     (typeof obj.reqId === "string" && REQ_ID_PATTERN.test(obj.reqId)) ||
     (Number.isInteger(obj.reqId) && obj.reqId >= 0)
@@ -1436,6 +1746,21 @@ function parseLogLine(raw) {
   const rawMethod = reqObj ? reqObj.method : obj.method;
   const rawUrl = reqObj ? reqObj.url : obj.url;
   const rawStatusCode = resObj ? resObj.statusCode : obj.statusCode;
+  // the serialized err object carries statusCode only when the error itself
+  // held it as an own enumerable property — which is exactly the shape the
+  // rate limiter's default rejection error has (plain Error + statusCode 429)
+  const errObj = obj.err && typeof obj.err === "object" ? obj.err : null;
+  const errStatusCode =
+    errObj &&
+    Number.isInteger(errObj.statusCode) &&
+    errObj.statusCode >= 100 &&
+    errObj.statusCode <= 599
+      ? errObj.statusCode
+      : null;
+  const errCode =
+    errObj && typeof errObj.code === "string" && RATE_LIMITED_CODE_PATTERN.test(errObj.code)
+      ? errObj.code
+      : null;
   return {
     structured: true,
     time: ts,
@@ -1445,6 +1770,8 @@ function parseLogLine(raw) {
     method: typeof rawMethod === "string" && SAFE_METHODS.has(rawMethod) ? rawMethod : null,
     url: typeof rawUrl === "string" ? urlPathOnly(rawUrl) : null,
     statusCode: Number.isInteger(rawStatusCode) ? rawStatusCode : null,
+    errStatusCode,
+    errCode,
     responseTime:
       typeof obj.responseTime === "number" && Number.isFinite(obj.responseTime)
         ? obj.responseTime
@@ -1456,6 +1783,405 @@ function levelLabel(level) {
   if (typeof level === "number" && PINO_LEVELS[level]) return PINO_LEVELS[level];
   if (typeof level === "string" && /^[a-z]{1,10}$/.test(level)) return level;
   return "unknown";
+}
+
+// ---------------------------------------------------------------------------
+// request budget gate
+// ---------------------------------------------------------------------------
+
+/**
+ * Reads the helper-failure spool under the same record-dir hygiene as the
+ * other record files. An absent file is zero helper failures — legitimate
+ * only because the server log is the primary source and must itself be
+ * complete. An irregular or unreadable file is an incomplete source, and
+ * every unparsable or invalid line is counted, never dropped silently.
+ */
+function readHelperFailures(recordDir) {
+  const file = readRecordDirFile(path.join(recordDir, HELPER_FAILURES_FILE), {
+    maxBytes: HELPER_FAILURES_CAP_BYTES,
+  });
+  if (file.state === "absent") return { state: "absent", failures: [], invalid: 0 };
+  if (file.state !== "ok") return { state: file.state, failures: [], invalid: 0 };
+  const failures = [];
+  let invalid = 0;
+  for (const line of (file.text ?? "").split("\n")) {
+    if (!line.trim()) continue;
+    const failure = parseHelperFailure(line);
+    if (failure) failures.push(failure);
+    else invalid++;
+  }
+  return { state: "ok", failures, invalid };
+}
+
+/** Field-by-field validation; an untrusted record never reaches the output. */
+function parseHelperFailure(line) {
+  const obj = parseJsonObject(line);
+  if (!obj || obj.schema !== 1) return null;
+  const label =
+    typeof obj.label === "string" && obj.label.length > 0 && obj.label.length <= 200
+      ? obj.label
+      : null;
+  const klass = HELPER_CLASSES.includes(obj.class) ? obj.class : null;
+  const utc = isIsoUtc(obj.utc) ? obj.utc : null;
+  const location =
+    typeof obj.location === "string" && obj.location.length > 0 && obj.location.length <= 300
+      ? obj.location
+      : null;
+  if (!label || !klass || !utc || !location) return null;
+  const rawStatus = obj.status;
+  const status =
+    Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599 ? rawStatus : null;
+  // row consistency: http and body-transfer failures carry the observed
+  // status, connection failures carry none. A connection row is valid only
+  // when the status is literally absent or null — any PRESENT value (a
+  // fractional number, a string, an out-of-range integer) makes the whole
+  // line invalid, counted with the other unparsable spool lines
+  if (klass !== "connection" && status === null) return null;
+  if (klass === "connection" && rawStatus !== undefined && rawStatus !== null) return null;
+  const requestId =
+    typeof obj.requestId === "string" && REQ_ID_PATTERN.test(obj.requestId) ? obj.requestId : null;
+  const code = typeof obj.code === "string" && HELPER_CODE_PATTERN.test(obj.code) ? obj.code : null;
+  return {
+    label,
+    class: klass,
+    utc,
+    status,
+    requestId,
+    location,
+    code,
+    limiter: parseLimiter(obj.limiter),
+  };
+}
+
+function parseLimiter(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const fields = {};
+  let any = false;
+  for (const key of ["limit", "remaining", "reset", "retryAfter"]) {
+    const value = raw[key];
+    const valid = Number.isInteger(value) && value >= 0 && value <= 999999999;
+    fields[key] = valid ? value : null;
+    if (valid) any = true;
+  }
+  return any ? fields : null;
+}
+
+/** The finalizer's own expected ordered windows for a matrix job. */
+function parseRecordWindows(record) {
+  const raw = record?.windows;
+  if (!Array.isArray(raw)) return { windows: [], invalid: 0 };
+  const windows = [];
+  let invalid = 0;
+  for (const w of raw) {
+    // a window name must match the pattern the workload wrapper enforces;
+    // anything else never reaches the budget lines and is counted instead
+    if (
+      w &&
+      typeof w === "object" &&
+      typeof w.name === "string" &&
+      WINDOW_NAME_PATTERN.test(w.name)
+    ) {
+      windows.push({
+        name: w.name,
+        startUtc: isIsoUtc(w.startUtc) ? w.startUtc : null,
+        endUtc: isIsoUtc(w.endUtc) ? w.endUtc : null,
+        exitCode: Number.isInteger(w.exitCode) ? w.exitCode : null,
+        signal: typeof w.signal === "string" && w.signal.length <= 32 ? w.signal : null,
+      });
+    } else {
+      invalid++;
+    }
+  }
+  return { windows, invalid };
+}
+
+/**
+ * The single valid window per expected suite name: at most one range each,
+ * start strictly before end. A duplicated or inverted record entry never
+ * participates, so per-line traffic attribution stays bounded by the
+ * expected suites no matter what the record holds.
+ */
+function validExpectedWindowRanges(windows) {
+  const ranges = [];
+  for (const name of EXPECTED_WINDOWS) {
+    const window = windows.find(
+      (candidate) =>
+        candidate.name === name &&
+        candidate.startUtc !== null &&
+        candidate.endUtc !== null &&
+        Date.parse(candidate.startUtc) < Date.parse(candidate.endUtc),
+    );
+    if (window) ranges.push({ name, startUtc: window.startUtc, endUtc: window.endUtc });
+  }
+  return ranges;
+}
+
+/**
+ * Emits the whole budget section: per-window lines, coverage, traffic,
+ * counts, sanitized matched records, per-helper correlation, and the
+ * budget-verdict line. Returns the budget verdict so the exit logic can
+ * combine it with the stability verdict. Every value is validated before it
+ * is printed; the vocabulary is fixed and the samples bounded.
+ */
+function emitBudgetSection(
+  out,
+  { record, evidence, helperReport, mode, analysis, observationStartUtc, workloadCutoffUtc },
+) {
+  if (analysis.verdict === VERDICTS.NOT_ATTEMPTED) {
+    out.emit("budget-verdict", "not-applicable");
+    return { verdict: "not-applicable", reason: null };
+  }
+
+  const { windows, invalid: invalidWindowNames } = parseRecordWindows(record);
+  if (invalidWindowNames > 0) {
+    out.emit("budget-window-invalid", `count=${q(String(invalidWindowNames))}`);
+  }
+  // bounded samples: past the cap the windows are counted, not printed
+  for (const w of windows.slice(0, BUDGET_SAMPLE_CAP)) {
+    const durationMs =
+      w.startUtc !== null && w.endUtc !== null
+        ? Date.parse(w.endUtc) - Date.parse(w.startUtc)
+        : null;
+    out.emit(
+      "budget-window",
+      `name=${q(w.name)}`,
+      `start=${q(w.startUtc ?? "none")}`,
+      `end=${q(w.endUtc ?? "none")}`,
+      `exit=${q(w.exitCode === null ? "none" : String(w.exitCode))}`,
+      ...(w.signal !== null ? [`signal=${q(w.signal)}`] : []),
+      `durationMs=${q(durationMs === null ? "none" : String(durationMs))}`,
+    );
+  }
+  if (windows.length > BUDGET_SAMPLE_CAP) {
+    out.emit("budget-window-omitted", `count=${q(String(windows.length - BUDGET_SAMPLE_CAP))}`);
+  }
+
+  const bootFailed =
+    record?.bootAttempted === true &&
+    Number.isInteger(record?.bootExitCode) &&
+    record.bootExitCode !== 0;
+  const coverage = [];
+  let duplicateCount = 0;
+  for (const [index, name] of EXPECTED_WINDOWS.entries()) {
+    const entries = windows.filter((w) => w.name === name);
+    // exactly one valid window per expected suite: a second record entry is
+    // a duplicate (tampered or buggy record), and dates that do not order
+    // are invalid — both fail that suite's coverage closed
+    if (entries.length > 1) {
+      duplicateCount += entries.length - 1;
+      coverage.push({ name, status: "duplicate" });
+      continue;
+    }
+    const window = entries[0];
+    if (
+      window &&
+      window.startUtc !== null &&
+      window.endUtc !== null &&
+      Date.parse(window.startUtc) < Date.parse(window.endUtc)
+    ) {
+      coverage.push({ name, status: "complete" });
+      continue;
+    }
+    if (window && window.startUtc !== null && window.endUtc !== null) {
+      coverage.push({ name, status: "invalid" });
+      continue;
+    }
+    // a missing window is skipped-after-failure only when an earlier
+    // expected window failed or was itself unrecordable, or the boot failed;
+    // otherwise it is an unexplained gap
+    const earlierFailed =
+      bootFailed ||
+      coverage.some((c) => c.status !== "complete") ||
+      windows.some(
+        (w) =>
+          EXPECTED_WINDOWS.indexOf(w.name) !== -1 &&
+          EXPECTED_WINDOWS.indexOf(w.name) < index &&
+          w.exitCode !== null &&
+          w.exitCode !== 0,
+      );
+    if (window && window.startUtc !== null) coverage.push({ name, status: "interrupted" });
+    else if (earlierFailed) coverage.push({ name, status: "skipped-after-failure" });
+    else coverage.push({ name, status: "gap" });
+  }
+  if (duplicateCount > 0) {
+    out.emit("budget-window-duplicate", `count=${q(String(duplicateCount))}`);
+  }
+  const coverageStatus = coverage.every((c) => c.status === "complete")
+    ? "complete"
+    : coverage.find((c) => c.status !== "complete").status;
+  const coverageProblem = coverage.find((c) => c.status !== "complete");
+  out.emit(
+    "budget-coverage",
+    `observationStart=${q(observationStartUtc || "none")}`,
+    `workloadCutoff=${q(workloadCutoffUtc || "none")}`,
+    `expected=${q(EXPECTED_WINDOWS.join(","))}`,
+    `status=${q(coverageStatus)}`,
+    ...(coverageProblem
+      ? [`reason=${q(`window-${coverageProblem.name}-${coverageProblem.status}`)}`]
+      : []),
+  );
+
+  const scan = evidence.logScan;
+  for (const name of EXPECTED_WINDOWS) {
+    out.emit(
+      "budget-traffic",
+      `name=${q(name)}`,
+      `incoming=${q(String(scan ? (scan.traffic.get(name) ?? 0) : 0))}`,
+    );
+  }
+
+  const helperFailures = helperReport?.failures ?? [];
+  const classCount = (klass) => helperFailures.filter((f) => f.class === klass).length;
+  const helper429s = helperFailures.filter((f) => f.class === "http" && f.status === 429);
+  const matched429 = helper429s.filter((f) => {
+    const flags = f.requestId !== null ? scan?.join.get(f.requestId) : undefined;
+    return flags !== undefined && flags.completion429;
+  });
+  const pairs429 = scan
+    ? [...scan.completion429ReqIds].filter((id) => scan.rejectionReqIds.has(id)).length
+    : 0;
+  out.emit(
+    "budget-helpers",
+    `state=${q(helperReport?.state ?? "absent")}`,
+    `count=${q(String(helperFailures.length))}`,
+    `invalid=${q(String(helperReport?.invalid ?? 0))}`,
+  );
+  out.emit(
+    "budget-counts",
+    `incoming=${q(String(scan?.incoming ?? 0))}`,
+    `completions=${q(String(scan?.completions ?? 0))}`,
+    `completions429=${q(String(scan?.completions429 ?? 0))}`,
+    `rejections429=${q(String(scan?.rejections429 ?? 0))}`,
+    // informational: mapped non-429 client errors are valid rejections,
+    // never a budget problem
+    `rejectionsOther=${q(String(scan?.rejectionsOther ?? 0))}`,
+    `pairs429=${q(String(pairs429))}`,
+    `helperFailures=${q(String(helperFailures.length))}`,
+    `helperHttp=${q(String(classCount("http")))}`,
+    `helperConnection=${q(String(classCount("connection")))}`,
+    `helperBodyTransfer=${q(String(classCount("body-transfer")))}`,
+    `helper429=${q(String(helper429s.length))}`,
+    `helper429Matched=${q(String(matched429.length))}`,
+    `helperInvalid=${q(String(helperReport?.invalid ?? 0))}`,
+  );
+
+  for (const entry of scan?.completion429Sample ?? []) {
+    out.emit("budget-record", `source=${q("completion")}`, ...budgetRecordFields(entry));
+  }
+  for (const entry of scan?.rejectionSample ?? []) {
+    out.emit("budget-record", `source=${q("rejection")}`, ...budgetRecordFields(entry));
+  }
+
+  // bounded samples: past the cap the failures are counted, not printed
+  helperFailures.slice(0, BUDGET_SAMPLE_CAP).forEach((failure, index) => {
+    const flags = failure.requestId !== null ? scan?.join.get(failure.requestId) : undefined;
+    const serverMatch =
+      flags === undefined || flags === null
+        ? "none"
+        : flags.completion429 && flags.rejection
+          ? "joined"
+          : flags.completion429
+            ? "completion"
+            : flags.rejection
+              ? "rejection"
+              : "none";
+    out.emit(
+      "budget-helper",
+      `index=${q(String(index))}`,
+      `utc=${q(failure.utc)}`,
+      `label=${q(failure.label)}`,
+      `class=${q(failure.class)}`,
+      `status=${q(failure.status === null ? "none" : String(failure.status))}`,
+      `requestId=${q(failure.requestId ?? "none")}`,
+      `serverMatch=${q(serverMatch)}`,
+      ...limiterFields(failure.limiter),
+    );
+  });
+  if (helperFailures.length > BUDGET_SAMPLE_CAP) {
+    out.emit(
+      "budget-helper-omitted",
+      `count=${q(String(helperFailures.length - BUDGET_SAMPLE_CAP))}`,
+    );
+  }
+
+  // Incompleteness first, in EVERY mode: a truncated log source, an
+  // unexplained window gap/interruption, or an unreadable/invalid helper
+  // spool make every count above partial. Rate-limit rejections and
+  // no-traffic windows are deliberately NOT incompleteness — they are
+  // expected findings a diagnostic run reports, not missing evidence.
+  const problems = [];
+  if (evidence.logsComplete !== true) problems.push(BUDGET_PROBLEMS.INCOMPLETE_LOGS);
+  if (coverageStatus !== "complete") {
+    problems.push(
+      coverageStatus === "gap"
+        ? BUDGET_PROBLEMS.WINDOW_GAP
+        : coverageStatus === "interrupted"
+          ? BUDGET_PROBLEMS.WINDOW_INTERRUPTED
+          : coverageStatus === "duplicate"
+            ? BUDGET_PROBLEMS.WINDOW_DUPLICATE
+            : coverageStatus === "invalid"
+              ? BUDGET_PROBLEMS.WINDOW_INVALID
+              : BUDGET_PROBLEMS.WINDOW_SKIPPED,
+    );
+  }
+  if (helperReport?.state === "irregular" || helperReport?.state === "unreadable") {
+    problems.push(BUDGET_PROBLEMS.HELPER_INCOMPLETE);
+  }
+  if ((helperReport?.invalid ?? 0) > 0) problems.push(BUDGET_PROBLEMS.HELPER_INVALID);
+  if ((scan?.malformedRecords ?? 0) > 0) problems.push(BUDGET_PROBLEMS.MALFORMED_RECORDS);
+
+  if (mode === "default-budget") {
+    // the deliberately reduced diagnostic budget is outside the acceptance
+    // requirement: report everything, enforce nothing here — but a partial
+    // evidence set must never masquerade as a clean report
+    out.emit(
+      "budget-verdict",
+      "REPORTED",
+      `reason=${q("diagnostic-mode")}`,
+      `complete=${q(String(problems.length === 0))}`,
+      ...(problems.length > 0 ? [`problems=${q(problems.join(","))}`] : []),
+    );
+    return { verdict: "REPORTED", reason: "diagnostic-mode" };
+  }
+
+  if (coverageStatus === "complete") {
+    for (const name of EXPECTED_WINDOWS) {
+      if ((scan?.traffic.get(name) ?? 0) < 1) {
+        problems.push(BUDGET_PROBLEMS.NO_TRAFFIC);
+        break;
+      }
+    }
+  }
+  if ((scan?.completions429 ?? 0) > 0) problems.push(BUDGET_PROBLEMS.SERVER_429);
+  if ((scan?.rejections429 ?? 0) > 0) problems.push(BUDGET_PROBLEMS.SERVER_REJECTIONS);
+  if (helper429s.length > 0) problems.push(BUDGET_PROBLEMS.HELPER_429);
+  if (problems.length === 0) {
+    out.emit("budget-verdict", "PASS");
+    return { verdict: "PASS", reason: null };
+  }
+  out.emit("budget-verdict", "REJECTED", `reason=${q(problems[0])}`);
+  return { verdict: "REJECTED", reason: problems[0] };
+}
+
+function budgetRecordFields(entry) {
+  // a rejection record carries its status on the serialized err, a
+  // completion record on res — print whichever the source supplied
+  const statusCode = entry.statusCode !== null ? entry.statusCode : entry.errStatusCode;
+  return [
+    `reqId=${q(entry.reqId ?? "none")}`,
+    `time=${q(entry.time ?? "none")}`,
+    `method=${q(entry.method ?? "none")}`,
+    `url=${q(entry.url ?? "none")}`,
+    `statusCode=${q(statusCode === null ? "none" : String(statusCode))}`,
+    `msg=${q(entry.msg ?? "none")}`,
+  ];
+}
+
+function limiterFields(limiter) {
+  if (!limiter) return [];
+  return ["limit", "remaining", "reset", "retryAfter"]
+    .filter((key) => limiter[key] !== null)
+    .map((key) => `limiter${key[0].toUpperCase()}${key.slice(1)}=${q(String(limiter[key]))}`);
 }
 
 /**
@@ -1507,7 +2233,12 @@ async function runFinalize(ctx) {
   // "Matrix" and "finalizer-self-test " behave exactly as the workflow
   // conditions do
   const mode = rawMode.trim().toLowerCase();
-  if (mode !== "" && mode !== "matrix" && mode !== "finalizer-self-test") {
+  if (
+    mode !== "" &&
+    mode !== "matrix" &&
+    mode !== "default-budget" &&
+    mode !== "finalizer-self-test"
+  ) {
     out.emit("usage-error", "unknown-mode");
     // a boot may already be running: tear the stack down before the
     // fixed-message exit, never leave it behind on a bad mode
@@ -1552,6 +2283,14 @@ async function runFinalize(ctx) {
     ? record.observationStartUtc
     : "";
 
+  // the helper-failure spool is read before the log scan so the scan can
+  // join helper request ids against server records in the same pass
+  const helperReport = readHelperFailures(recordDir);
+  const interestingReqIds = new Set(
+    helperReport.failures.filter((f) => f.requestId !== null).map((f) => f.requestId),
+  );
+  const windowRanges = validExpectedWindowRanges(parseRecordWindows(record).windows);
+
   const evidence = {
     psRows: null,
     inspects: new Map(),
@@ -1563,10 +2302,13 @@ async function runFinalize(ctx) {
     replayEvents: [],
     replayFailed: false,
     logsFailed: false,
+    logScan: null,
+    logsComplete: false,
   };
 
   let analysis;
   let abnormal;
+  let budget = null;
   let cleanupStatus = "failed";
   let cleanupDetail = "";
 
@@ -1680,8 +2422,18 @@ async function runFinalize(ctx) {
           ],
           { deadlineMs: deadline, maxBytes: LOG_CAP_BYTES },
         );
-        if (logs.ok) emitLogAnalysis(out, logs.result, service);
-        else {
+        if (logs.ok) {
+          const logText = String(logs.result?.stdout ?? "");
+          evidence.logsComplete = logs.result?.overflow !== true && logs.result?.timedOut !== true;
+          evidence.logScan = scanLogText(logText, { windowRanges, interestingReqIds });
+          emitLogAnalysis(
+            out,
+            evidence.logScan,
+            service,
+            Buffer.byteLength(logText),
+            logs.result?.overflow === true || logs.result?.timedOut === true,
+          );
+        } else {
           evidence.logsFailed = true;
           out.emit("evidence-error", `section=${q("logs")}`, `code=${q(logs.failCode)}`);
         }
@@ -1816,8 +2568,20 @@ async function runFinalize(ctx) {
     }
 
     // 6. verdict (computed from the latest inspect values), then the
-    // separate abnormal-state fact
+    // separate abnormal-state fact. The request-budget gate emits its
+    // evidence and its own verdict line before the stability verdict, so a
+    // reviewer reads the full request-window story first.
     analysis = analyzeEvidence({ record, evidence, service, knownIds, recordProblems });
+    abnormal = analyzeAbnormalFinalState({ record, evidence });
+    budget = emitBudgetSection(out, {
+      record,
+      evidence,
+      helperReport,
+      mode,
+      analysis,
+      observationStartUtc,
+      workloadCutoffUtc,
+    });
     for (const trigger of analysis.unstableTriggers) {
       out.emit("restart-evidence", `kind=${q(trigger.kind)}`, ...trigger.detailParts);
     }
@@ -1827,7 +2591,6 @@ async function runFinalize(ctx) {
       ...(analysis.reason ? [`reason=${q(analysis.reason)}`] : []),
     );
 
-    abnormal = analyzeAbnormalFinalState({ record, evidence });
     out.emit(
       "abnormal-final-state",
       String(abnormal.state === true),
@@ -1837,6 +2600,7 @@ async function runFinalize(ctx) {
     if (record) {
       record.verdict = analysis.verdict;
       record.abnormalFinalState = abnormal.state === "unknown" ? null : abnormal.state === true;
+      record.budgetVerdict = budget.verdict;
       writeRecordQuiet(recordDir, record);
     }
   } catch (err) {
@@ -1869,7 +2633,12 @@ async function runFinalize(ctx) {
   const separateFailure = abnormal.state === true || cleanupStatus === "failed";
   const passable =
     analysis.verdict === VERDICTS.PASS || analysis.verdict === VERDICTS.NOT_ATTEMPTED;
-  const exitCode = passable && !separateFailure ? 0 : 1;
+  const budgetOk =
+    budget !== null &&
+    (budget.verdict === "PASS" ||
+      budget.verdict === "REPORTED" ||
+      budget.verdict === "not-applicable");
+  const exitCode = passable && !separateFailure && budgetOk ? 0 : 1;
   return { exitCode, lines: out.lines };
 }
 
