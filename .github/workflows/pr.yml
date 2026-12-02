@@ -12,11 +12,9 @@
 #   (--use-gl=angle --use-angle=swiftshader) so the MapLibre WebGL2 canvas
 #   renders on runner hosts; WebKit sets the mesa software-GL env, and
 #   Firefox runs headed under Xvfb (headless Firefox on Linux has no WebGL2
-#   path). A repo-owned finalizer records the boot observation before
-#   compose up and always runs one last step that prints collected
-#   lifecycle evidence (restart/OOM facts, container events, API logs),
-#   computes the fail-closed stability verdict, and tears the stack down
-#   last — any observed restart or OOM kill fails the job.
+#   path). A repo-owned finalizer records the boot, then always runs one
+#   last step that prints API restart/OOM evidence and fails the job on
+#   any restart, OOM kill or inconclusive evidence before tearing down.
 # - commitlint is the single engine for PR title + PR commit range
 #   (official commitlint CI pattern); e2e artifacts upload on failure only.
 

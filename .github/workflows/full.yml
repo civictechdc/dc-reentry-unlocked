@@ -11,12 +11,9 @@
 #   (thresholds.break: null) — scores are observations, not gates, until a
 #   deliberate review lands on numbers.
 #
-# The compose-mode dispatch input has exactly two values: "matrix" (the
-# default, the normal compose e2e) and "finalizer-self-test" (exercises the
-# real finalize step of the compose job with fixed restart evidence and no
-# Docker: the workload steps and the sibling jobs skip, and the job is
-# expected to conclude as failure). Unknown values fail a dedicated
-# validation step; the PR workflow has no dispatch inputs at all.
+# compose-mode: "matrix" (default) runs everything; "finalizer-self-test"
+# runs only the compose job's finalize step, with fixed restart evidence
+# and no Docker, and must conclude as failure. Unknown values are rejected.
 
 name: Full suite (manual)
 
@@ -54,9 +51,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Validate compose-mode input
-        # Rejects anything outside the two fixed dispatch values with a
-        # fixed message (the raw value is never echoed). Runs before any
-        # install work so a bad dispatch fails in seconds.
+        # Fixed message only; the raw value is never echoed.
         if: github.event.inputs.compose-mode != '' && github.event.inputs.compose-mode != 'matrix' && github.event.inputs.compose-mode != 'finalizer-self-test'
         run: |
           echo "compose-mode must be one of: matrix, finalizer-self-test"
@@ -85,14 +80,12 @@ jobs:
         run: pnpm -C apps/web e2e:prod
 
       - name: Record Compose observation start
-        # binds the job identity, the Compose project and the observation
-        # start time, and starts the bounded docker events capture the
-        # finalize step closes
+        # Records job, project and observation start; starts the event capture
+        # the finalize step closes.
         if: github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == ''
         run: node scripts/compose-e2e-finalizer.mjs setup
 
-      # The finalizer marks the boot attempt and records the compose exit
-      # code before propagating it, so a failed boot is still attributable.
+      # Marks the boot attempt and propagates compose's exit code.
       - name: Boot API + web with Docker Compose
         if: github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == ''
         run: node scripts/compose-e2e-finalizer.mjs up
@@ -120,14 +113,10 @@ jobs:
         run: xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" pnpm -C apps/web e2e:ci
 
       - name: Finalize Compose
-        # Evidence before removal: always runs, even after a failed earlier
-        # step. The finalizer prints collected lifecycle evidence (final
-        # compose ps, inspect facts, container events, API logs), computes
-        # the fail-closed stability verdict, then tears the stack down last
-        # and reports cleanup separately. Its nonzero exits for UNSTABLE or
-        # INCONCLUSIVE keep the job red on top of any earlier failure. The
-        # dispatch input selects the mode via the environment only; the run
-        # block never interpolates it.
+        # Always runs: prints lifecycle evidence and the fail-closed stability
+        # verdict, then tears down. UNSTABLE or INCONCLUSIVE fails the job on top
+        # of any earlier failure. The mode arrives via env only; this block never
+        # interpolates it.
         if: always()
         env:
           COMPOSE_E2E_MODE: ${{ github.event.inputs.compose-mode }}
@@ -144,8 +133,7 @@ jobs:
 
   audit:
     name: pnpm audit (dependency vulnerabilities)
-    # skipped for the finalizer-self-test dispatch: only the compose e2e
-    # job's finalize step runs in that fixture
+    # Skipped for finalizer-self-test.
     if: github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -170,8 +158,7 @@ jobs:
 
   determinism:
     name: Datagen + model-doc determinism (frozen diffs)
-    # skipped for the finalizer-self-test dispatch: only the compose e2e
-    # job's finalize step runs in that fixture
+    # Skipped for finalizer-self-test.
     if: github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -223,8 +210,7 @@ jobs:
 
   mutation:
     name: StrykerJS mutation (report-only)
-    # skipped for the finalizer-self-test dispatch: only the compose e2e
-    # job's finalize step runs in that fixture
+    # Skipped for finalizer-self-test.
     if: github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 120
