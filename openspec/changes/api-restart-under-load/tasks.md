@@ -126,7 +126,7 @@ block handover until restored; retries are not an interim fix.
   evaluation with missing samples, unhealthy state, restart/OOM and
   rate-limit rejection fixtures. Record image identity and tool versions;
   report sampled headroom, not a heap or capacity guarantee.
-- [ ] 3.3 Human-gated: Read the PR matrix job log and dispatch
+- [x] 3.3 Human-gated: Read the PR matrix job log and dispatch
   `gh workflow run full.yml --ref <implementation-branch> -f compose-mode=matrix`;
   read the Full
   matrix job log using `gh run view --job <id> --log` for each. Pass
