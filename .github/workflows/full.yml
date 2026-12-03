@@ -12,9 +12,10 @@
 #   deliberate review lands on numbers.
 #
 # compose-mode: "matrix" (default) runs everything; "default-budget" is a diagnostic-only run
-# at the application's default rate limit and never counts as acceptance; "finalizer-self-test"
-# runs only the compose job's finalize step, with fixed restart evidence and no Docker, and must
-# conclude as failure. Unknown values are rejected.
+# at the application's default rate limit and never counts as acceptance; "sustained-load"
+# runs only the dedicated load-probe job; "finalizer-self-test" runs only the compose job's
+# finalize step, with fixed restart evidence and no Docker, and must conclude as failure.
+# Unknown values are rejected.
 
 name: Full suite (manual)
 
@@ -22,13 +23,14 @@ on:
   workflow_dispatch:
     inputs:
       compose-mode:
-        description: "matrix runs the normal Compose e2e; default-budget is a diagnostic run at the application's default rate-limit budget, reported but never enforced and never acceptance; finalizer-self-test exercises the finalize step with fixed restart evidence and no Docker"
+        description: "matrix runs the normal Compose e2e; default-budget is a diagnostic run at the application's default rate-limit budget, reported but never enforced and never acceptance; sustained-load runs only the dedicated load probe with memory sampling; finalizer-self-test exercises the finalize step with fixed restart evidence and no Docker"
         type: choice
         default: matrix
         options:
           - matrix
           - default-budget
           - finalizer-self-test
+          - sustained-load
 
 permissions:
   contents: read
@@ -36,6 +38,8 @@ permissions:
 jobs:
   e2e:
     name: E2E matrix + production probe
+    # the sustained-load dispatch has its own job
+    if: github.event.inputs.compose-mode != 'sustained-load'
     runs-on: ubuntu-24.04
     # compose builds + the browser matrix + the production probe (which
     # builds the web app another time); the matrix alone stays well below
@@ -54,9 +58,9 @@ jobs:
 
       - name: Validate compose-mode input
         # Fixed message only; the raw value is never echoed.
-        if: github.event.inputs.compose-mode != '' && github.event.inputs.compose-mode != 'matrix' && github.event.inputs.compose-mode != 'finalizer-self-test' && github.event.inputs.compose-mode != 'default-budget'
+        if: github.event.inputs.compose-mode != '' && github.event.inputs.compose-mode != 'matrix' && github.event.inputs.compose-mode != 'finalizer-self-test' && github.event.inputs.compose-mode != 'default-budget' && github.event.inputs.compose-mode != 'sustained-load'
         run: |
-          echo "compose-mode must be one of: matrix, finalizer-self-test, default-budget"
+          echo "compose-mode must be one of: matrix, finalizer-self-test, default-budget, sustained-load"
           exit 1
 
       - name: Announce the diagnostic budget mode
@@ -146,6 +150,68 @@ jobs:
           path: apps/web/playwright-report
           if-no-files-found: ignore
           retention-days: 14
+
+  sustained-load:
+    name: Sustained load probe
+    # exclusive dispatch choice: only this job runs for it
+    if: github.event.inputs.compose-mode == 'sustained-load'
+    runs-on: ubuntu-24.04
+    # probe and sampler get three minutes; the rest of the budget goes to
+    # build, evidence and teardown
+    timeout-minutes: 15
+    env:
+      # the probe keeps the normal CI budget
+      API_RATE_LIMIT_MAX: "100000"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install pnpm + Node.js (pinned via package.json packageManager)
+        # the probe, sampler and finalizer are plain Node; no host installs
+        uses: pnpm/setup@fa36a5ef7dcdefc3a7cb25655c122e00cf6e636e # v3.1.2
+        with:
+          runtime: node@24
+          install: false
+
+      - name: Record Compose observation start
+        run: node scripts/compose-e2e-finalizer.mjs setup
+
+      - name: Boot API + web with Docker Compose
+        # a hosted boot takes about a minute; the cap reserves finalize time
+        timeout-minutes: 8
+        id: boot
+        run: node scripts/compose-e2e-finalizer.mjs up
+
+      - name: Show Compose services and boot checkpoint
+        run: |
+          docker compose ps
+          node scripts/compose-e2e-finalizer.mjs checkpoint
+
+      - name: Record runner Docker Engine and Compose versions
+        run: |
+          docker version --format 'engine={{.Server.Version}}'
+          docker compose version --short
+
+      - name: Sample API memory at readiness
+        run: node scripts/compose-e2e-finalizer.mjs memory --at readiness
+
+      - name: Sustained load
+        id: load
+        # 165 s child deadline + a 15 s trailing sample stay inside the
+        # three-minute probe budget
+        run: node scripts/compose-e2e-finalizer.mjs workload --name load --sample-every-ms 5000 --deadline-ms 165000 -- node scripts/compose-e2e-load-driver.mjs
+
+      - name: Sample API memory after drain
+        # taken even when the probe failed
+        if: steps.boot.outcome == 'success' && !cancelled()
+        run: node scripts/compose-e2e-finalizer.mjs memory --at drain
+
+      - name: Finalize Compose
+        # mode via env only; never interpolated
+        if: always()
+        env:
+          COMPOSE_E2E_MODE: ${{ github.event.inputs.compose-mode }}
+        run: node scripts/compose-e2e-finalizer.mjs finalize
 
   audit:
     name: pnpm audit (dependency vulnerabilities)
