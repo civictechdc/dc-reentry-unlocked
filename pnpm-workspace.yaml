@@ -78,13 +78,14 @@ audit:
     - GHSA-x5fp-wj9c-mxmx
     - GHSA-4mjr-xmp4-gh2g
     - GHSA-6pq8-jhm2-2vcw
-    # minimatch via the stryker/eslint dev chains (dev-only, never a
-    # production dep). REMOVE when the chain's minimatch lands >=11.0.1.
+    # minimatch via @stryker-mutator/core 10.1.1 (the eslint chain moved to
+    # minimatch 11.x). REMOVE when the chain's minimatch lands >=11.0.1.
     - GHSA-g3hv-75wg-m249
-    # deepmerge via @sveltejs/vite-plugin-svelte (build-time only, never in
-    # the production runtime image). There is NO patched deepmerge yet —
-    # REMOVE this entry the moment one ships. Accepted 2026-10-31.
-    - GHSA-gcqx-w48m-w2h4
+    # minimatch via @stryker-mutator/core 10.1.1 (the only remaining
+    # minimatch 10.x chain; dev-only mutation tooling, never in production
+    # deps or the runtime images, no in-range fix exists). REMOVE when the
+    # chain's minimatch lands >=11.0.8.
+    - GHSA-c859-jr93-m5j4
     # zod via @google/design.md@0.4.0 (dev-only design-token CLI, sole
     # consumer; it validates only repo-authored DESIGN.md content, nothing
     # network- or user-supplied, and is unreachable in production). REMOVE
