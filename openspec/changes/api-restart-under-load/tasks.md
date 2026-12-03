@@ -113,13 +113,13 @@ block handover until restored; retries are not an interim fix.
 
 ## 3. Stability evidence and conditional correction
 
-- [ ] 3.1 Add the bounded D7 load driver for the fixed loopback `/units`
+- [x] 3.1 Add the bounded D7 load driver for the fixed loopback `/units`
   target; report offered, admitted and completed requests, misses, error
   classes, throughput and latency. Verify: `pnpm test` uses fixed-clock
   and request fixtures to check 1,200 slots in 120 seconds, four in
   flight, five-second deadlines through body read, no retries/catch-up
   bursts, and success only when all offered responses complete cleanly.
-- [ ] 3.2 Wire Full's exclusive `sustained-load` job to the unchanged
+- [x] 3.2 Wire Full's exclusive `sustained-load` job to the unchanged
   Compose posture, shared finalizer and memory sampling (D1–D3, D5–D7,
   D9). Verify: `pnpm test` checks manual-only job selection and time
   budgets, evidence for readiness/during-load/after-drain, and pass/fail
