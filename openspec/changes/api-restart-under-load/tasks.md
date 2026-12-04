@@ -153,7 +153,7 @@ block handover until restored; retries are not an interim fix.
   baseline only after the applicable repo gates and fresh normal PR/Full
   matrix and sustained evidence meet 3.3–3.4. No speculative tuning or
   helper retries.
-- [ ] 3.6 Human-gated: After the mode input and sustained job land on
+- [x] 3.6 Human-gated: After the mode input and sustained job land on
   the default branch, and before recording the baseline, dispatch
   `gh workflow run full.yml --ref <default-branch> -f compose-mode=matrix`
   and `gh workflow run full.yml --ref <default-branch> -f compose-mode=sustained-load`
@@ -168,7 +168,7 @@ rollback invalidates acceptance.
 
 ## 4. Record and hand over
 
-- [ ] 4.1 Record the verified serving baseline in `docs/runbook.md` (D8):
+- [x] 4.1 Record the verified serving baseline in `docs/runbook.md` (D8):
   use the default-branch evidence from 3.6 and the reviewed PR matrix.
   tested commit and image identity, Node version, startup and serving
   path, CPU/memory and heap posture, init/restart/healthcheck settings,
@@ -176,7 +176,7 @@ rollback invalidates acceptance.
   evidence and limits. Verify: `pnpm lint` and `pnpm format:check`; check
   settings against `compose.yaml` and the landed Dockerfile, and
   distinguish the tested image identity from a deployment digest pin.
-- [ ] 4.2 Human-gated: Compare the runbook with the landed files and
+- [x] 4.2 Human-gated: Compare the runbook with the landed files and
   reviewed CI job logs. Pass only if the recorded posture matches
   accepted matrix and sustained evidence and this prerequisite has
   landed. Record the handover revision and whether the lane is still

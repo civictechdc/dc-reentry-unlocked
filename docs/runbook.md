@@ -187,6 +187,183 @@ docker builder prune
 After the teardown the container listing shows no dc-reentry containers —
 only its column header row with zero rows beneath it.
 
+### Serving baseline (tested 2026-12-04)
+
+This section records the Compose serving posture as landed at commit
+`0a1c167` and tested on 2026-12-04, with the evidence behind it —
+hosted job logs expire, so the numbers live here. Root `compose.yaml`
+and the Dockerfiles stay authoritative for settings.
+
+**Tested identity.** The landed commit is `0a1c167` on `main`; both
+default-branch runs checked it out directly. The pull request's
+pre-merge matrix job checked out GitHub's test-merge commit
+`aff7358…` (head `2962037` into base `ab8307f`). That commit is no
+longer retrievable, so its tree was not read directly. What is
+checkable: `0a1c167`'s parents are exactly `ab8307f…` and `2962037…`;
+the head descends from that base (`git merge-base --is-ancestor
+ab8307f 2962037` exits 0); `0a1c167` and `2962037` share one tree hash
+(`861d20e6…`). The test merge pairs the same two commits, so it would
+carry the head's tree by inference, not by a verified comparison. Each
+hosted job builds its own images, so an image ID is the tested
+identity of that one job — never a deployment digest pin: the two
+default-branch jobs on the same commit produced different API image
+IDs.
+
+| run         | API image ID (sha256, full)                                               |
+| ----------- | ------------------------------------------------------------------------- |
+| 47262561859 | `sha256:acc73671ce5f71fe72878d8f5992c1cecb6d232d3ee6844f7f40285a06ec192f` |
+| 47262580834 | `sha256:013cdbdc9286eb6bf01776f56dd3f266603aad445d505c065680aeafa9f46f59` |
+| 47258823074 | `sha256:afbac9683fd837bf097dbed21f4670184ace330aa0dc8b4561879ade28043f57` |
+
+Base image: both Dockerfiles build `FROM node:22-slim`, a floating tag
+deliberately not digest-pinned. All three jobs resolved it to the same
+image digest,
+`node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb`,
+recorded in full so later base-image drift stays detectable. The exact
+Node patch version was not captured.
+
+**Node version.** The image runtime is Node 22 (`node:22-slim`). The
+CI runner's own Node (`node@24`, setup step) drives Compose and the
+probe — runner tooling, not the image runtime.
+
+**Startup and serving path.** The Compose boot above starts two
+services: `api`, built from `apps/api/Dockerfile`, running
+`node node_modules/tsx/dist/cli.mjs src/server.ts` and publishing
+`127.0.0.1:3000`; and `web`, built from `apps/web/Dockerfile`, running
+the adapter-node server (`node build/index.js`) and publishing
+`127.0.0.1:5173`, started only after the API reports healthy. Measured
+boot step wall time: about 50 s, 43 s and 44 s in the sustained, matrix
+and pull-request jobs.
+
+**CPU, memory and heap posture.** The API runs with `mem_limit: 512m`
+and `cpus: 1.0`; the web service with `mem_limit: 256m` / `cpus: 0.5`.
+No explicit heap flag exists anywhere (no `NODE_OPTIONS`, no
+`--max-old-space-size`): V8 sizes its heap under default rules, and the
+container ceiling is the 512 MiB `mem_limit` — not any V8 limit.
+27 `docker stats` samples in the sustained run: readiness
+69,510,103 B (66.3 MiB), peak 87,461,724 B (83.4 MiB), drain
+87,031,808 B (83.0 MiB); at the sampled API peak 449,409,188 B (83.7%)
+of the 536,870,912 B (512 MiB) limit remained, and the web container's
+memory was not sampled. The series: usage rose from 66.3 to
+78.6 MiB between the readiness sample (03:55:00Z) and the first
+in-window sample 1.6 s later (cause not established), then held flat at
+78.1–78.7 MiB for 90 s (19 samples, 5 s apart), stepped once to
+86,958,408 B (82.9 MiB, about 4.4 MiB in one interval) about 95 s into
+the window, then 82.9–83.4 MiB to the end. The finalizer's
+least-squares trend over the 25 in-window samples (readiness and drain
+excluded), 2,576,492.796 B/min ≈ 2.46 MiB/min, reflects that single
+mid-window step within this window rather than a steady rise.
+
+**Init, restart, healthcheck (exactly as landed).** Both services set
+`init: true` (tini as PID 1) and `restart: unless-stopped`. Each
+healthcheck probes every 5 s with a 5 s timeout, 12 retries and a 10 s
+start period: the API tests `GET /health`, the web service tests the
+served SPA root. An unhealthy probe does not by itself restart a
+container under this policy.
+
+**Rate limiting — default vs CI-only.** The API's default is 100
+requests per minute per client IP (`DEFAULT_RATE_LIMIT` in
+`apps/api/src/app.ts`), and `compose.yaml` keeps it
+(`API_RATE_LIMIT_MAX: ${API_RATE_LIMIT_MAX:-100}`). The CI workflows
+export `API_RATE_LIMIT_MAX=100000` for the Compose e2e matrix and
+sustained-load jobs only (the diagnostic `default-budget` dispatch
+keeps 100), so back-to-back suites do not exhaust it — that budget
+must never be inherited as a deployment default. A
+shell-exported `API_RATE_LIMIT_MAX` overrides the `:-100` default —
+unset it before any boot that is not a deliberate CI-style reproduction
+(section 1 recommends exporting it for local matrix runs). All three
+recorded jobs therefore ran with the CI budget of 100000; they say
+nothing about behavior under the default 100 per minute. Before a
+deployment, remove any override from the shell, Compose env files and
+deployment config, and check the effective limit.
+
+**Run records.** All three jobs succeeded on 2026-12-04:
+
+| run ID      | job (job ID)                                 | trigger                           | commit                                         |
+| ----------- | -------------------------------------------- | --------------------------------- | ---------------------------------------------- |
+| 47262561859 | Sustained load probe (144805329565)          | manual dispatch, `sustained-load` | `0a1c167`                                      |
+| 47262580834 | E2E matrix + production probe (144805393704) | manual dispatch, `matrix`         | `0a1c167`                                      |
+| 47258823074 | Compose e2e matrix (144792874169)            | pull request #29 gate             | head `2962037` (built as test-merge `aff7358`) |
+
+Read a job log with `gh run view --job <job-id> --log`; dispatch the
+sustained probe with:
+
+```sh
+gh workflow run full.yml --ref main -f compose-mode=sustained-load
+```
+
+It measures whatever `main` points at when it is dispatched, so record
+that commit alongside the results.
+
+**Evidence.** Sustained run: one window of 120.06 s in which the driver
+repeated a single, unfiltered loopback `GET /units` request —
+sequential in practice, observed maximum one request in flight
+(`maxInFlight` 1; the driver permits 4), about 10 per second —
+completing 1,200 of 1,200 offered, with zero misses, blocked, late,
+non-OK, transport failures, body transfer failures, body mismatches or
+deadlines; every response body 896,581 B (one shared size, as the
+driver requires), 1,075,897,200 B transferred; latency p50 16 ms,
+p95 18 ms, max 45 ms. Budget: coverage complete. The API's request log
+holds 1,223 records inside the load window and 1,226 incoming and
+1,226 completion records over the whole observation, all routes with
+health checks included (the driver itself sent 1,200), with zero 429
+completions or rejections and zero helper 429s. The API container
+ended with restart count 0, `oomKilled=false`, healthy; Docker events
+counted oom=0, die=0, start=1, restart=0; budget, load and overall
+verdicts all PASS, no abnormal final state, memory evidence complete.
+Matrix run: a separate production-build probe before Compose, not run
+against the Compose images: 4 passed (19.5 s); BDD golden paths 24
+passed (33.2 s); spec suite 254 passed, 3 skipped, 1 flaky (passed on
+retry; 8.5 m). The three skipped entries are deliberate conditional
+skips: one Chromium-only touch test
+(`apps/web/e2e/map-dismissal.spec.ts:409`), skipped in the Firefox and
+WebKit projects, and one desktop-only canvas proof
+(`apps/web/e2e/design-states.spec.ts:351`), skipped in the
+`mobile-chromium` project. The flaky test failed its
+first attempt and passed on retry, which CI allows once
+(`apps/web/playwright.ci.config.ts:106`): the desktop-WebKit
+click-drag pan test in the default-branch run, the desktop-Firefox
+address-label canvas test in the pull request run. Budget coverage
+complete: the API's request log accounts 1,611 incoming and 1,609
+completion records plus two `stream closed prematurely` records, zero
+429s of every kind; at finalize the Compose listing showed both
+services running and healthy, the API container inspected with restart
+count 0 and no OOM kill, and the API container's Docker events counted
+oom=0, die=0, start=1, restart=0 — budget PASS, no abnormal final
+state. The pull request's pre-merge matrix run (kept as separate
+evidence) matches: BDD 24 passed (37.1 s), spec 254 passed, 3 skipped,
+1 flaky (passed on retry; 8.2 m); 1,608 incoming and 1,607 completion
+records plus one `stream closed prematurely` record; the same
+zero-oom, zero-restart API event count.
+
+**What this evidence does and does not establish.** One sustained
+window of about 120 s — not an endurance or capacity result. Latency
+figures are loopback measurements on one GitHub-hosted `ubuntu-24.04`
+runner (hardware not recorded), not targets for a deployed path. The
+driver checked status, media type and body length, not content, so this
+is not a representative-traffic result. `docker stats` memory is
+whole-container usage: neither heap nor a capacity guarantee. V8's
+old-space limit is not the container ceiling — the 512 MiB `mem_limit`
+is what an out-of-memory kill would act on. The mid-window memory step
+lands about 95 s into the window; whether such a step recurs on a
+longer run is not established by one window. The baseline no longer
+applies once the image contents, the Compose settings or the rate-limit
+default change — rerun both the Compose matrix and the sustained-load
+acceptance before inheriting the revised posture. Hosted job logs
+expire; these numbers are the durable record.
+
+**Posture decision.** The posture was retained unchanged (user decision
+2026-12-04): the evidence above left the tested defaults in place —
+zero restarts, no OOM kill, 1,200 clean body reads, 83.7% sampled
+memory headroom — with no tuning, no higher ceiling, no heap flag, no
+weaker healthcheck, no disabled restart policy. A later deployment must
+inherit this tested serving posture, not the CI budget or the image
+IDs; retries inside the e2e test helpers stay forbidden, which is a
+separate rule from the suite-level retry above. This section is not a
+digest pin and not authorization to start implementing the container
+deployment or to deploy: both wait for their own prerequisites to land
+and for an explicit human go-ahead.
+
 ## 4. Dataset regeneration
 
 The frozen dataset (`data/units.json`, committed) must stay byte-identical
