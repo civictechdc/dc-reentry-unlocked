@@ -153,7 +153,7 @@ block handover until restored; retries are not an interim fix.
   baseline only after the applicable repo gates and fresh normal PR/Full
   matrix and sustained evidence meet 3.3–3.4. No speculative tuning or
   helper retries.
-- [ ] 3.6 Human-gated: After the mode input and sustained job land on
+- [x] 3.6 Human-gated: After the mode input and sustained job land on
   the default branch, and before recording the baseline, dispatch
   `gh workflow run full.yml --ref <default-branch> -f compose-mode=matrix`
   and `gh workflow run full.yml --ref <default-branch> -f compose-mode=sustained-load`
