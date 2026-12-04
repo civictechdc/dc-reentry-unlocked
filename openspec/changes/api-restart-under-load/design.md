@@ -278,6 +278,13 @@ report headroom and trend and require human review before calling the
 baseline settled. If that evidence is insufficient, local process/GC
 profiling remains human-gated.
 
+**User decision, 2026-12-03:** a completed body read must be real
+dataset work. The driver accepts a 200 only when the response media type
+is `application/json`, the body is non-empty, and every completed body
+has the same byte length as the first (the dataset is frozen). Any
+mismatch fails the probe as `body-mismatch`, never as a transport
+failure in the driver's verdict.
+
 **D8 — Inherit only the verified serving posture.** Do not alter Compose
 or the image to make the first measurement pass. If the evidence stays
 clean, retain the tested defaults; if it confirms a restart, establish
@@ -289,6 +296,12 @@ Re-run normal matrix and sustained acceptance against the resulting
 baseline if it changes. No higher ceiling, heap flag, weaker healthcheck
 or disabled restart policy as an unmeasured workaround. Helper retries
 are forbidden unconditionally (user decision, 2026-11-26).
+
+**User decision, 2026-12-04:** the sustained run left the tested posture
+intact — zero restarts, no OOM kill, 1,200 clean body reads and 83.5%
+sampled memory headroom — so the posture is retained unchanged (512 MiB,
+one CPU, the Node 22 image without a heap flag, `init: true`,
+`unless-stopped`, the existing `/health` policy); no correction follows.
 
 At closeout, record the landed commit, measured image identity and Node
 version, startup/serving path, effective memory/CPU ceilings, heap

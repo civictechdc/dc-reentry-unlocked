@@ -113,20 +113,20 @@ block handover until restored; retries are not an interim fix.
 
 ## 3. Stability evidence and conditional correction
 
-- [ ] 3.1 Add the bounded D7 load driver for the fixed loopback `/units`
+- [x] 3.1 Add the bounded D7 load driver for the fixed loopback `/units`
   target; report offered, admitted and completed requests, misses, error
   classes, throughput and latency. Verify: `pnpm test` uses fixed-clock
   and request fixtures to check 1,200 slots in 120 seconds, four in
   flight, five-second deadlines through body read, no retries/catch-up
   bursts, and success only when all offered responses complete cleanly.
-- [ ] 3.2 Wire Full's exclusive `sustained-load` job to the unchanged
+- [x] 3.2 Wire Full's exclusive `sustained-load` job to the unchanged
   Compose posture, shared finalizer and memory sampling (D1–D3, D5–D7,
   D9). Verify: `pnpm test` checks manual-only job selection and time
   budgets, evidence for readiness/during-load/after-drain, and pass/fail
   evaluation with missing samples, unhealthy state, restart/OOM and
   rate-limit rejection fixtures. Record image identity and tool versions;
   report sampled headroom, not a heap or capacity guarantee.
-- [ ] 3.3 Human-gated: Read the PR matrix job log and dispatch
+- [x] 3.3 Human-gated: Read the PR matrix job log and dispatch
   `gh workflow run full.yml --ref <implementation-branch> -f compose-mode=matrix`;
   read the Full
   matrix job log using `gh run view --job <id> --log` for each. Pass
@@ -135,7 +135,7 @@ block handover until restored; retries are not an interim fix.
   records complete window boundaries and traffic, zero server rate-limit
   rejections and helper 429s, zero restarts and no OOM kill. Confirm
   Full's regular production probe and sibling jobs still run.
-- [ ] 3.4 Human-gated: Dispatch once with
+- [x] 3.4 Human-gated: Dispatch once with
   `gh workflow run full.yml --ref <implementation-branch> -f compose-mode=sustained-load` for the
   measured baseline. Read the dedicated job log via
   `gh run view --job <id> --log`. Pass only if all 1,200 body reads
@@ -146,7 +146,7 @@ block handover until restored; retries are not an interim fix.
   acceptance; this run is separate, required sustained-load evidence.
   If evidence is missing or outcomes mismatch, stop for human review
   before widening; local profiling requires explicit approval.
-- [ ] 3.5 Human-gated: Decide from the collected evidence whether to
+- [x] 3.5 Human-gated: Decide from the collected evidence whether to
   retain the tested posture (D8). If a restart is confirmed, approve
   only a specific, evidence-backed correction and its regression check
   before implementation in a separate reviewed slice. Pass the changed

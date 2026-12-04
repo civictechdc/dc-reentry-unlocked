@@ -27,6 +27,13 @@ const BOOT_SIDE_IF = `${MATRIX_ONLY_IF} || github.event.inputs.compose-mode == '
 const UPLOAD_IF = `failure() && (${BOOT_SIDE_IF})`;
 const SPEC_IF =
   "(github.event.inputs.compose-mode == 'matrix' || github.event.inputs.compose-mode == '') && success() || (github.event.inputs.compose-mode == 'default-budget' && steps.boot.outcome == 'success' && !cancelled())";
+const ANNOUNCE_IF = "github.event.inputs.compose-mode == 'default-budget'";
+const VALIDATE_IF =
+  "github.event.inputs.compose-mode != '' && github.event.inputs.compose-mode != 'matrix' && github.event.inputs.compose-mode != 'finalizer-self-test' && github.event.inputs.compose-mode != 'default-budget'";
+const E2E_JOB_IF = "github.event.inputs.compose-mode != 'sustained-load'";
+const SUSTAIN_JOB_IF = "github.event.inputs.compose-mode == 'sustained-load'";
+const DRAIN_IF = "steps.boot.outcome == 'success' && !cancelled()";
+const ALL_MODES = ["matrix", "", "default-budget", "finalizer-self-test", "sustained-load"];
 
 function parseIndentTree(text) {
   const root = { content: "", children: [] };
@@ -70,7 +77,7 @@ function jobNode(tree, jobName) {
 }
 
 function parseStep(node) {
-  const step = { name: "", id: null, if: null, uses: null, runLines: [], env: {} };
+  const step = { name: "", id: null, if: null, uses: null, runLines: [], env: {}, with: {} };
   const named = node.content.match(/^- name:\s*(.*)$/);
   step.name = named ? named[1].trim() : node.content.replace(/^- /, "");
   for (const c of node.children) {
@@ -89,6 +96,13 @@ function parseStep(node) {
         const kv = splitKv(e.content);
         step.env[kv.key] = kv.value;
       }
+    } else if (key === "with") {
+      for (const e of c.children) {
+        const kv = splitKv(e.content);
+        step.with[kv.key] = kv.value;
+      }
+    } else if (key === "timeout-minutes") {
+      step.timeoutMinutes = value;
     }
   }
   return step;
@@ -306,7 +320,7 @@ describe("pr workflow compose wiring", () => {
 });
 
 describe("full workflow compose wiring", () => {
-  test("declares the compose-mode dispatch choice with the three fixed options", () => {
+  test("declares the compose-mode dispatch choice with the four fixed options", () => {
     const on = child(fullTree, "on");
     const dispatch = child(on, "workflow_dispatch");
     const inputs = child(dispatch, "inputs");
@@ -320,7 +334,18 @@ describe("full workflow compose wiring", () => {
       "matrix",
       "default-budget",
       "finalizer-self-test",
+      "sustained-load",
     ]);
+  });
+
+  test("mentions sustained-load in the dispatch description and the validation message", () => {
+    const mode = child(
+      child(child(child(fullTree, "on"), "workflow_dispatch"), "inputs"),
+      "compose-mode",
+    );
+    expect(childValue(mode, "description")).toContain("sustained-load");
+    const validate = jobSteps(fullTree, "e2e")[1];
+    expect(validate.runLines.join("\n")).toContain("sustained-load");
   });
 
   test("orders the e2e steps with checkout first, validation and the diagnostic notice right after it, and finalize before the failure-only upload", () => {
@@ -352,12 +377,14 @@ describe("full workflow compose wiring", () => {
   test("rejects unknown compose-mode values with a fixed message and a failing step", () => {
     const validate = jobSteps(fullTree, "e2e")[1];
     expect(validate.if).toBe(
-      "github.event.inputs.compose-mode != '' && github.event.inputs.compose-mode != 'matrix' && github.event.inputs.compose-mode != 'finalizer-self-test' && github.event.inputs.compose-mode != 'default-budget'",
+      `${VALIDATE_IF} && github.event.inputs.compose-mode != 'sustained-load'`,
     );
     expect(
       validate.runLines
         .join("\n")
-        .includes("compose-mode must be one of: matrix, finalizer-self-test, default-budget"),
+        .includes(
+          "compose-mode must be one of: matrix, finalizer-self-test, default-budget, sustained-load",
+        ),
     ).toBe(true);
     expect(validate.runLines.at(-1)).toBe("exit 1");
     expect(validate.runLines.join("\n").includes("inputs.")).toBe(false);
@@ -365,7 +392,7 @@ describe("full workflow compose wiring", () => {
 
   test("accepts every listed dispatch value and rejects an unknown one", () => {
     const validate = jobSteps(fullTree, "e2e")[1];
-    for (const mode of ["", "matrix", "finalizer-self-test", "default-budget"]) {
+    for (const mode of ["", "matrix", "finalizer-self-test", "default-budget", "sustained-load"]) {
       expect(evaluateIf(validate.if, { mode })).toBe(false);
     }
     expect(evaluateIf(validate.if, { mode: "tiny-artificial-limit" })).toBe(true);
@@ -374,7 +401,7 @@ describe("full workflow compose wiring", () => {
   test("prints a fixed diagnostic notice gated to the default-budget mode", () => {
     const notice = jobSteps(fullTree, "e2e")[2];
     expect(notice.name).toBe("Announce the diagnostic budget mode");
-    expect(notice.if).toBe("github.event.inputs.compose-mode == 'default-budget'");
+    expect(notice.if).toBe(ANNOUNCE_IF);
     expect(evaluateIf(notice.if, { mode: "default-budget" })).toBe(true);
     for (const mode of ["matrix", "", "finalizer-self-test"]) {
       expect(evaluateIf(notice.if, { mode })).toBe(false);
@@ -425,7 +452,7 @@ describe("full workflow compose wiring", () => {
       expect(evaluateIf(condition, { mode: "default-budget" })).toBe(false);
       expect(evaluateIf(condition, { mode: "matrix" })).toBe(true);
     }
-    expect(jobLevelIf(fullTree, "e2e")).toBe(null);
+    expect(jobLevelIf(fullTree, "e2e")).toBe(E2E_JOB_IF);
   });
 
   test("runs the spec suite on the exact fixed truth table: fixture mode never, matrix iff success, diagnostic iff a successful boot without cancellation", () => {
@@ -531,7 +558,7 @@ describe("full workflow compose wiring", () => {
   });
 
   test("keeps workflow input interpolation out of every run block", () => {
-    for (const job of ["e2e", "audit", "determinism", "mutation"]) {
+    for (const job of ["e2e", "sustained-load", "audit", "determinism", "mutation"]) {
       for (const s of jobSteps(fullTree, job)) {
         for (const line of s.runLines) {
           expect(line.includes("inputs."), `run line must not interpolate inputs: ${line}`).toBe(
@@ -546,7 +573,7 @@ describe("full workflow compose wiring", () => {
     for (const job of ["audit", "determinism", "mutation"]) {
       expect(jobLevelIf(fullTree, job)).toBe(MATRIX_ONLY_IF);
     }
-    expect(jobLevelIf(fullTree, "e2e")).toBe(null);
+    expect(jobLevelIf(fullTree, "e2e")).toBe(E2E_JOB_IF);
   });
 
   test("uploads the playwright report on failure outside the self-test fixture", () => {
@@ -595,5 +622,190 @@ describe("full workflow compose wiring", () => {
     expect(uses).toEqual(PINNED_ACTIONS);
     const permissions = child(fullTree, "permissions");
     expect(childValue(permissions, "contents")).toBe("read");
+  });
+
+  test("keeps every pre-existing e2e step condition byte-identical across all dispatch modes", () => {
+    // regression bar: the sustained-load addition appends only the validate
+    // clause and the job-level skip; nothing else may drift
+    const expected = new Map([
+      [
+        "Validate compose-mode input",
+        `${VALIDATE_IF} && github.event.inputs.compose-mode != 'sustained-load'`,
+      ],
+      ["Announce the diagnostic budget mode", ANNOUNCE_IF],
+      ["Production-build probe (adapter-node CSP + headers)", MATRIX_ONLY_IF],
+      ["Record Compose observation start", BOOT_SIDE_IF],
+      ["Boot API + web with Docker Compose", BOOT_SIDE_IF],
+      ["Show Compose services and boot checkpoint", BOOT_SIDE_IF],
+      ["BDD golden paths (generated from Gherkin features)", BOOT_SIDE_IF],
+      ["Spec suite across the browser matrix", SPEC_IF],
+      ["Finalize Compose", "always()"],
+      ["Upload Playwright report on failure", UPLOAD_IF],
+    ]);
+    for (const step of jobSteps(fullTree, "e2e")) {
+      if (step.if === null) continue;
+      expect(step.if, `${step.name} keeps its condition`).toBe(expected.get(step.name));
+    }
+    // the old mode gates stay closed for the exclusive sustained choice
+    for (const [name, condition] of expected) {
+      if (name === "Finalize Compose") continue;
+      expect(evaluateIf(condition, { mode: "sustained-load" }), name).toBe(false);
+    }
+    expect(evaluateIf(E2E_JOB_IF, { mode: "sustained-load" })).toBe(false);
+    for (const mode of ALL_MODES.filter((m) => m !== "sustained-load")) {
+      expect(evaluateIf(E2E_JOB_IF, { mode }), `e2e job under ${JSON.stringify(mode)}`).toBe(true);
+    }
+  });
+});
+
+describe("full workflow sustained-load job", () => {
+  test("places the dedicated job between the matrix job and audit", () => {
+    const jobs = child(fullTree, "jobs");
+    expect(jobs.children.map((c) => splitKv(c.content).key)).toEqual([
+      "e2e",
+      "sustained-load",
+      "audit",
+      "determinism",
+      "mutation",
+    ]);
+  });
+
+  test("runs the probe job only for the sustained-load dispatch value", () => {
+    const condition = jobLevelIf(fullTree, "sustained-load");
+    expect(condition).toBe(SUSTAIN_JOB_IF);
+    expect(evaluateIf(condition, { mode: "sustained-load" })).toBe(true);
+    for (const mode of ["matrix", "", "default-budget", "finalizer-self-test"]) {
+      expect(evaluateIf(condition, { mode }), `job under ${JSON.stringify(mode)}`).toBe(false);
+    }
+  });
+
+  test("keeps workflow_dispatch as the only trigger and bounds the job to fifteen minutes", () => {
+    const on = child(fullTree, "on");
+    expect(on.children.map((c) => splitKv(c.content).key)).toEqual(["workflow_dispatch"]);
+    const job = jobNode(fullTree, "sustained-load");
+    expect(childValue(job, "timeout-minutes")).toBe("15");
+    expect(childValue(job, "runs-on")).toBe("ubuntu-24.04");
+    const env = child(job, "env");
+    expect(childValue(env, "API_RATE_LIMIT_MAX")).toBe('"100000"');
+  });
+
+  test("orders the probe steps from observation setup through finalize with the fixed commands", () => {
+    const steps = jobSteps(fullTree, "sustained-load");
+    expect(steps.map((s) => s.name)).toEqual([
+      "Checkout",
+      "Install pnpm + Node.js (pinned via package.json packageManager)",
+      "Record Compose observation start",
+      "Boot API + web with Docker Compose",
+      "Show Compose services and boot checkpoint",
+      "Record runner Docker Engine and Compose versions",
+      "Sample API memory at readiness",
+      "Sustained load",
+      "Sample API memory after drain",
+      "Finalize Compose",
+    ]);
+    const run = (name) => steps.find((s) => s.name === name).runLines;
+    expect(run("Record Compose observation start")).toEqual([
+      "node scripts/compose-e2e-finalizer.mjs setup",
+    ]);
+    const boot = steps.find((s) => s.name === "Boot API + web with Docker Compose");
+    expect(boot.id).toBe("boot");
+    expect(boot.runLines).toEqual(["node scripts/compose-e2e-finalizer.mjs up"]);
+    expect(run("Show Compose services and boot checkpoint")).toEqual([
+      "docker compose ps",
+      "node scripts/compose-e2e-finalizer.mjs checkpoint",
+    ]);
+    expect(run("Record runner Docker Engine and Compose versions")).toEqual([
+      "docker version --format 'engine={{.Server.Version}}'",
+      "docker compose version --short",
+    ]);
+    expect(run("Sample API memory at readiness")).toEqual([
+      "node scripts/compose-e2e-finalizer.mjs memory --at readiness",
+    ]);
+    const load = steps.find((s) => s.name === "Sustained load");
+    expect(load.id).toBe("load");
+    expect(load.runLines).toEqual([
+      "node scripts/compose-e2e-finalizer.mjs workload --name load --sample-every-ms 5000 --deadline-ms 165000 -- node scripts/compose-e2e-load-driver.mjs",
+    ]);
+    expect(run("Sample API memory after drain")).toEqual([
+      "node scripts/compose-e2e-finalizer.mjs memory --at drain",
+    ]);
+    expect(run("Finalize Compose")).toEqual(["node scripts/compose-e2e-finalizer.mjs finalize"]);
+  });
+
+  test("gates the drain sample behind a successful uncancelled boot and finalize behind always", () => {
+    const steps = jobSteps(fullTree, "sustained-load");
+    const drain = steps.find((s) => s.name === "Sample API memory after drain");
+    expect(drain.if).toBe(DRAIN_IF);
+    expect(evaluateIf(drain.if, { bootOutcome: "success", cancelled: false })).toBe(true);
+    expect(evaluateIf(drain.if, { bootOutcome: "failure", cancelled: false })).toBe(false);
+    expect(evaluateIf(drain.if, { bootOutcome: "success", cancelled: true })).toBe(false);
+    const finalize = steps.find((s) => s.name === "Finalize Compose");
+    expect(finalize.if).toBe("always()");
+    expect(finalize.env.COMPOSE_E2E_MODE).toBe("${{ github.event.inputs.compose-mode }}");
+    expect(steps.filter((s) => (s.if ?? "").includes("always()")).map((s) => s.name)).toEqual([
+      "Finalize Compose",
+    ]);
+  });
+
+  test("caps only the boot step at eight minutes to reserve finalize time in the job", () => {
+    for (const [treeName, tree, jobs] of [
+      ["pr", prTree, ["e2e"]],
+      ["full", fullTree, ["e2e", "sustained-load", "audit", "determinism", "mutation"]],
+    ]) {
+      for (const job of jobs) {
+        for (const step of jobSteps(tree, job)) {
+          if (
+            treeName === "full" &&
+            job === "sustained-load" &&
+            step.name === "Boot API + web with Docker Compose"
+          ) {
+            expect(step.timeoutMinutes, `${job}/${step.name}`).toBe("8");
+          } else {
+            expect(
+              step.timeoutMinutes,
+              `${job}/${step.name} carries no step timeout`,
+            ).toBeUndefined();
+          }
+        }
+      }
+    }
+  });
+
+  test("installs no dependencies or browsers for the probe", () => {
+    const setup = jobSteps(fullTree, "sustained-load").find((s) =>
+      s.uses?.startsWith("pnpm/setup@"),
+    );
+    expect(setup.with.install).toBe("false");
+    expect(setup.with.cache).toBeUndefined();
+    const runSteps = jobSteps(fullTree, "sustained-load").filter((s) => s.runLines.length > 0);
+    expect(
+      runSteps.some((s) => s.runLines.join(" ").includes("pnpm install")),
+      "no dependency install step",
+    ).toBe(false);
+    expect(
+      runSteps.some((s) => s.runLines.join(" ").includes("playwright install")),
+      "no browser install step",
+    ).toBe(false);
+    expect(
+      runSteps.some((s) => s.runLines.join(" ").includes("e2e:")),
+      "no suite command runs in the probe job",
+    ).toBe(false);
+  });
+
+  test("keeps the probe job free of failure suppression, new actions and artifact uploads", () => {
+    const text = readFileSync(path.join(WORKFLOW_DIR, "full.yml"), "utf8");
+    expect(text.includes("continue-on-error")).toBe(false);
+    const job = jobNode(fullTree, "sustained-load");
+    const uses = jobSteps(fullTree, "sustained-load")
+      .map((s) => s.uses)
+      .filter(Boolean);
+    expect(uses.every((u) => PINNED_ACTIONS.includes(u))).toBe(true);
+    expect(uses.length).toBe(2);
+    expect(collectContent(job).some((c) => c.includes("upload-artifact"))).toBe(false);
+    expect(
+      jobSteps(fullTree, "sustained-load").every(
+        (s) => s.runLines.join("\n").includes("inputs.") === false,
+      ),
+    ).toBe(true);
   });
 });

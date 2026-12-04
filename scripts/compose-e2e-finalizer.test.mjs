@@ -19,6 +19,8 @@ import {
   cmdlineArgvMatches,
   defaultCapture,
   defaultRunner,
+  parseDockerSizeBytes,
+  parseStatsMemory,
   recordFileKind,
   runPhase,
   scanLogText,
@@ -106,6 +108,27 @@ function writeStatusFile(recordDir, status) {
   mkdirSync(recordDir, { recursive: true });
   writeFileSync(path.join(recordDir, "capture-status.json"), `${JSON.stringify({ status })}\n`);
 }
+
+/** The valid 14-key driver completion record line for the sustained fixture window. */
+function validLoadResult() {
+  return `${JSON.stringify({
+    schema: 1,
+    verdict: "PASS",
+    startedUtc: "2026-03-01T11:40:05.000Z",
+    offered: 1200,
+    admitted: 1200,
+    completed: 1200,
+    misses: 0,
+    blocked: 0,
+    late: 0,
+    nonOk: 0,
+    transportFailures: 0,
+    bodyTransferFailures: 0,
+    bodyMismatches: 0,
+    deadlines: 0,
+  })}\n`;
+}
+const resultFile = (dir) => path.join(dir, "load-result.json");
 
 function psRow(id, overrides = {}) {
   return {
@@ -1872,6 +1895,92 @@ describe("capture spooler subprocess", () => {
 });
 
 describe("setup phase", () => {
+  test("keeps a clean setup silent when no stale evidence exists", async () => {
+    const dir = tmpDir();
+    const log = [];
+    const runner = routeRunner(log, [
+      {
+        when: (args) => args[0] === "docker" && args[1] === "compose" && args[2] === "config",
+        reply: reply(JSON.stringify({ name: "dc-reentry-unlocked" }) + "\n"),
+      },
+    ]);
+    const capture = captureFake([]);
+
+    const res = await runPhase("setup", [], {
+      recordDir: dir,
+      runner,
+      capture,
+      sink: () => {},
+      env: { GITHUB_RUN_ID: "1001", GITHUB_RUN_ATTEMPT: "3", GITHUB_JOB: "e2e-matrix" },
+      now: () => WORKLOAD_CUTOFF,
+    });
+
+    // absence of stale files is silence: no evidence-error line on a clean run
+    expect(res.exitCode).toBe(0);
+    expect(
+      res.lines.some((l) => l.startsWith(PREFIX + "evidence-error")),
+      "no evidence-error on a clean setup",
+    ).toBe(false);
+    assertContractShape(res.lines);
+  });
+
+  test("clears stale evidence even when the compose project cannot be resolved", async () => {
+    const dir = tmpDir();
+    writeFileSync(path.join(dir, "memory.ndjson"), '{"utc":"stale"}\n');
+    const runner = async (args) => {
+      throw new Error("no docker: " + args.join(" "));
+    };
+
+    const res = await runPhase("setup", [], {
+      recordDir: dir,
+      runner,
+      capture: captureFake([]),
+      sink: () => {},
+      env: {},
+      now: () => WORKLOAD_CUTOFF,
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(existsSync(path.join(dir, "memory.ndjson"))).toBe(false);
+    assertContractShape(res.lines);
+  });
+
+  test("reports an unremovable stale result file and continues setup", async () => {
+    const dir = tmpDir();
+    // a directory cannot be removed by a plain rmSync: the stale clear
+    // fails for exactly this file
+    mkdirSync(path.join(dir, "load-result.json"));
+    const log = [];
+    const runner = routeRunner(log, [
+      {
+        when: (args) => args[0] === "docker" && args[1] === "compose" && args[2] === "config",
+        reply: reply(JSON.stringify({ name: "dc-reentry-unlocked" }) + "\n"),
+      },
+    ]);
+    const capture = captureFake([]);
+
+    const res = await runPhase("setup", [], {
+      recordDir: dir,
+      runner,
+      capture,
+      sink: () => {},
+      env: { GITHUB_RUN_ID: "1001", GITHUB_RUN_ATTEMPT: "3", GITHUB_JOB: "e2e-matrix" },
+      now: () => WORKLOAD_CUTOFF,
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(
+      res.lines.some((l) =>
+        l.startsWith(`${PREFIX}evidence-error section="setup" code="stale-result-not-removed"`),
+      ),
+    ).toBe(true);
+    // setup otherwise proceeds unchanged: the record and the spooler start
+    const record = JSON.parse(readFileSync(path.join(dir, "observation.json"), "utf8"));
+    expect(record.project).toBe("dc-reentry-unlocked");
+    expect(record.captureStatus).toBe("started");
+    assertContractShape(res.lines);
+  });
+
   test("records observation start, job key and project from compose config and starts the detached spooler", async () => {
     const dir = tmpDir();
     const log = [];
@@ -3728,6 +3837,2030 @@ describe("request budget gate", () => {
     expect(res.exitCode).toBe(0);
     expect(verdictValue(res.lines)).toBe("NOT_ATTEMPTED");
     expect(budgetLine(res.lines)).toBe(`${PREFIX}budget-verdict not-applicable`);
+    assertContractShape(res.lines);
+  });
+
+  test("joins a budget-record sample to the matching incoming request's method and url", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: rejectedRequestLog("req-429-1") }));
+
+    const res = await finalize(["--mode", "default-budget"], {
+      recordDir: dir,
+      runner,
+      capture: captureFake([]),
+    });
+
+    // the rejection/completion log lines carry no req.method/req.url; the
+    // join supplies them from the incoming record with the same reqId. The
+    // diagnostic mode keeps the run green so the join itself is what the
+    // assertions land on.
+    expect(res.exitCode).toBe(0);
+    expect(budgetVerdictValue(res.lines)).toBe("REPORTED");
+    const completion = res.lines.find((l) => l.includes('budget-record source="completion"'));
+    expect(completion).toContain('method="GET"');
+    expect(completion).toContain('url="/api/units"');
+    const rejection = res.lines.find((l) => l.includes('budget-record source="rejection"'));
+    expect(rejection).toContain('method="GET"');
+    expect(rejection).toContain('url="/api/units"');
+    assertContractShape(res.lines);
+  });
+
+  test("prints none for method and url when no incoming record holds the same reqId", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const unmatched =
+      cleanLogsStdout() +
+      pinoLine(30, "request rejected", {
+        reqId: 99,
+        err: { type: "Error", message: "Rate limit exceeded, retry in 59s", statusCode: 429 },
+      }) +
+      pinoLine(30, "request completed", {
+        reqId: 99,
+        res: { statusCode: 429 },
+        responseTime: 4,
+      });
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: unmatched }));
+
+    const res = await finalize(["--mode", "default-budget"], {
+      recordDir: dir,
+      runner,
+      capture: captureFake([]),
+    });
+
+    expect(res.exitCode).toBe(0);
+    for (const source of ["completion", "rejection"]) {
+      const record = res.lines.find((l) => l.includes(`budget-record source="${source}"`));
+      expect(record).toContain('reqId="99"');
+      expect(record).toContain('method="none"');
+      expect(record).toContain('url="none"');
+    }
+    assertContractShape(res.lines);
+  });
+
+  test("prints none for the method when the incoming request used a method outside the allowlist", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const exoticMethod =
+      cleanLogsStdout() +
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 20, req: { method: "PROPFIND", url: "/api/units" } },
+        LOG_TS,
+      ) +
+      pinoLine(30, "request completed", {
+        reqId: 20,
+        res: { statusCode: 429 },
+        responseTime: 5,
+      });
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: exoticMethod }));
+
+    const res = await finalize(["--mode", "default-budget"], {
+      recordDir: dir,
+      runner,
+      capture: captureFake([]),
+    });
+
+    expect(res.exitCode).toBe(0);
+    const completion = res.lines.find((l) => l.includes('budget-record source="completion"'));
+    expect(completion).toContain('method="none"');
+    // the url still joins: only the unallowed method is withheld
+    expect(completion).toContain('url="/api/units"');
+    assertContractShape(res.lines);
+  });
+});
+
+describe("docker stats memory parsing", () => {
+  const STATS_ID = ID_A.slice(0, 12);
+  const statsRow = (memKey, memValue, id = STATS_ID) =>
+    `${JSON.stringify({ ID: id, CPUPerc: "0.5%", [memKey]: memValue })}\n`;
+
+  test("converts the docker stats unit table to exact byte counts", () => {
+    // hand-computed: 1.5KiB = 1536; 2.352MiB = floor(2466250.752 + 0.5);
+    // 512MiB = 2^29; 1GiB = 2^30; 3TiB = 3 * 2^40
+    expect(parseDockerSizeBytes("0B")).toBe(0);
+    expect(parseDockerSizeBytes("1.5KiB")).toBe(1536);
+    expect(parseDockerSizeBytes("2.352MiB")).toBe(2466251);
+    expect(parseDockerSizeBytes("512MiB")).toBe(536870912);
+    expect(parseDockerSizeBytes("1GiB")).toBe(1073741824);
+    expect(parseDockerSizeBytes("3TiB")).toBe(3298534883328);
+  });
+
+  test("parses the documented MemUsage example into usage and limit bytes", () => {
+    const parsed = parseStatsMemory(statsRow("MemUsage", "2.352MiB / 982.5MiB"), ID_A);
+    expect(parsed).toEqual({ ok: true, code: null, usageBytes: 2466251, limitBytes: 1030225920 });
+  });
+
+  test("accepts the MemoryUsage field alias when MemUsage is absent", () => {
+    const parsed = parseStatsMemory(statsRow("MemoryUsage", "512MiB / 512MiB"), ID_A);
+    expect(parsed).toEqual({ ok: true, code: null, usageBytes: 536870912, limitBytes: 536870912 });
+  });
+
+  test("rejects garbage, extra spaces, decimal units and unknown suffixes as unparsable", () => {
+    for (const value of [
+      "banana",
+      "2.352MiB/982.5MiB",
+      "2.352MiB  /  982.5MiB",
+      "2.352MiB / ",
+      "2.352MB / 982.5MB",
+      "2QiB / 1GiB",
+      "2.352MiB / 982.5KB",
+      "12345KiB / 1GiB",
+    ]) {
+      const parsed = parseStatsMemory(statsRow("MemUsage", value), ID_A);
+      expect(parsed, value).toEqual({ ok: false, code: "unparsable" });
+    }
+  });
+
+  test("rejects a missing memory field, a wrong row id and ambiguous rows", () => {
+    expect(parseStatsMemory(`${JSON.stringify({ ID: STATS_ID })}\n`, ID_A)).toEqual({
+      ok: false,
+      code: "unparsable",
+    });
+    expect(parseStatsMemory(statsRow("MemUsage", "1MiB / 2MiB", "deadbeef1234"), ID_A)).toEqual({
+      ok: false,
+      code: "id-mismatch",
+    });
+    const twice = statsRow("MemUsage", "1MiB / 2MiB") + statsRow("MemUsage", "1MiB / 2MiB");
+    expect(parseStatsMemory(twice, ID_A)).toEqual({ ok: false, code: "id-mismatch" });
+  });
+
+  test("rejects byte counts beyond the safe-integer range as unparsable", () => {
+    // 1 YiB exceeds the safe-integer range: it must never print as 1.2e+28
+    expect(parseDockerSizeBytes("1YiB")).toBe(null);
+    expect(parseStatsMemory(statsRow("MemUsage", "1YiB / 1YiB"), ID_A)).toEqual({
+      ok: false,
+      code: "unparsable",
+    });
+  });
+
+  test("rejects a row id shorter than twelve characters", () => {
+    // docker prints 12-character short ids; a shorter prefix match is a
+    // planted or broken row, never this container
+    expect(parseStatsMemory(statsRow("MemUsage", "1MiB / 2MiB", ID_A.slice(0, 6)), ID_A)).toEqual({
+      ok: false,
+      code: "id-mismatch",
+    });
+  });
+});
+
+describe("memory phase", () => {
+  const isStats = (args) =>
+    args[0] === "docker" && args[1] === "stats" && args[2] === "--no-stream";
+  const statsReply = reply(
+    `${JSON.stringify({ ID: ID_A.slice(0, 12), MemUsage: "2.352MiB / 982.5MiB" })}\n`,
+  );
+  const memoryFile = (dir) => path.join(dir, "memory.ndjson");
+  const readSpool = (dir) =>
+    readFileSync(memoryFile(dir), "utf8")
+      .split("\n")
+      .filter((l) => l.trim())
+      .map((l) => JSON.parse(l));
+
+  test("appends one valid record and emits one sample line on a clean stats read", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    const calls = [];
+    const runner = routeRunner(calls, [{ when: isStats, reply: statsReply }]);
+
+    const res = await runPhase("memory", ["--at", "readiness"], {
+      recordDir: dir,
+      runner,
+      sink: () => {},
+      now: () => WORKLOAD_CUTOFF,
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(calls.some((c) => isStats(c.args) && c.args.at(-1) === ID_A)).toBe(true);
+    expect(readSpool(dir)).toEqual([
+      {
+        utc: WORKLOAD_CUTOFF,
+        at: "readiness",
+        id: ID_A,
+        usageBytes: 2466251,
+        limitBytes: 1030225920,
+        ok: true,
+        code: null,
+      },
+    ]);
+    expect(res.lines.at(-1)).toBe(
+      `${PREFIX}memory-sample utc="${WORKLOAD_CUTOFF}" at="readiness" id="${ID_A}" usage="2466251" limit="1030225920" ok="true"`,
+    );
+    expect(statSync(memoryFile(dir)).mode & 0o777).toBe(0o600);
+  });
+
+  test("records a stats failure as ok=false and still exits zero", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    const calls = [];
+    const runner = routeRunner(calls, [{ when: isStats, reply: reply("", { code: 1 }) }]);
+
+    const res = await runPhase("memory", ["--at", "drain"], {
+      recordDir: dir,
+      runner,
+      sink: () => {},
+      now: () => WORKLOAD_CUTOFF,
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(readSpool(dir)).toEqual([
+      {
+        utc: WORKLOAD_CUTOFF,
+        at: "drain",
+        id: ID_A,
+        usageBytes: null,
+        limitBytes: null,
+        ok: false,
+        code: "exit-1",
+      },
+    ]);
+    expect(res.lines.at(-1)).toContain('ok="false"');
+    expect(res.lines.at(-1)).toContain('code="exit-1"');
+  });
+
+  test("rejects an unknown --at value with a usage error before any command", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    const calls = [];
+    const runner = routeRunner(calls, [{ when: isStats, reply: statsReply }]);
+
+    const res = await runPhase("memory", ["--at", "bogus"], {
+      recordDir: dir,
+      runner,
+      sink: () => {},
+    });
+
+    expect(res.exitCode).toBe(2);
+    expect(res.lines.some((l) => l.startsWith(PREFIX + "usage-error at-invalid"))).toBe(true);
+    expect(calls.length).toBe(0);
+    expect(existsSync(memoryFile(dir))).toBe(false);
+  });
+
+  test("fails with record-missing when no observation record exists", async () => {
+    const dir = tmpDir();
+    const calls = [];
+    const runner = routeRunner(calls, [{ when: isStats, reply: statsReply }]);
+
+    const res = await runPhase("memory", ["--at", "readiness"], {
+      recordDir: dir,
+      runner,
+      sink: () => {},
+    });
+
+    expect(res.exitCode).toBe(1);
+    expect(res.lines.some((l) => l.startsWith(PREFIX + "record-missing"))).toBe(true);
+    expect(calls.length).toBe(0);
+  });
+
+  test("prints the fixed no-boot-id line and exits one when the record holds no boot id", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ boot: null }));
+    const calls = [];
+    const runner = routeRunner(calls, [{ when: isStats, reply: statsReply }]);
+
+    const res = await runPhase("memory", ["--at", "readiness"], {
+      recordDir: dir,
+      runner,
+      sink: () => {},
+      now: () => WORKLOAD_CUTOFF,
+    });
+
+    expect(res.exitCode).toBe(1);
+    expect(res.lines.at(-1)).toBe(`${PREFIX}memory-sample ok="false" code="no-boot-id"`);
+    expect(calls.length).toBe(0);
+    expect(readSpool(dir)[0]).toMatchObject({
+      at: "readiness",
+      id: null,
+      ok: false,
+      code: "no-boot-id",
+    });
+  });
+
+  test("stops appending at the spool cap and records the overflow marker", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(memoryFile(dir), `${" ".repeat(262143)}\n`);
+    const calls = [];
+    const runner = routeRunner(calls, [{ when: isStats, reply: statsReply }]);
+
+    const res = await runPhase("memory", ["--at", "readiness"], {
+      recordDir: dir,
+      runner,
+      sink: () => {},
+      now: () => WORKLOAD_CUTOFF,
+    });
+
+    // the cap stops the append and the marker is recorded; the unpersisted
+    // sample fails the step even though the marker channel works
+    expect(res.exitCode).toBe(1);
+    expect(existsSync(path.join(dir, "memory.ndjson.overflow"))).toBe(true);
+    expect(statSync(memoryFile(dir)).size).toBe(262144);
+  });
+
+  test("refuses a planted fifo at the spool path without hanging or following it", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    expect(spawnSync("mkfifo", [memoryFile(dir)]).status).toBe(0);
+    const calls = [];
+    const runner = routeRunner(calls, [{ when: isStats, reply: statsReply }]);
+
+    const res = await runPhase("memory", ["--at", "readiness"], {
+      recordDir: dir,
+      runner,
+      sink: () => {},
+      now: () => WORKLOAD_CUTOFF,
+    });
+
+    // the guarded open refuses the fifo: no hang, no throw, the sample still
+    // prints, the fifo holds whatever the planter put there, and the failed
+    // append drops the write-failed marker finalize reads; the unpersisted
+    // sample fails the step
+    expect(res.exitCode).toBe(1);
+    expect(res.lines.at(-1)).toContain('ok="true"');
+    expect(lstatSync(memoryFile(dir)).isFIFO()).toBe(true);
+    expect(existsSync(path.join(dir, "memory.ndjson.write-failed"))).toBe(true);
+  }, 2000);
+
+  test("records a capped stats output as a failed sample, never a valid one", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    const calls = [];
+    const runner = routeRunner(calls, [
+      {
+        when: isStats,
+        reply: reply(
+          `${JSON.stringify({ ID: ID_A.slice(0, 12), MemUsage: "2.352MiB / 982.5MiB" })}\n`,
+          { overflow: true },
+        ),
+      },
+    ]);
+
+    const res = await runPhase("memory", ["--at", "readiness"], {
+      recordDir: dir,
+      runner,
+      sink: () => {},
+      now: () => WORKLOAD_CUTOFF,
+    });
+
+    expect(res.exitCode).toBe(0);
+    const samples = readSpool(dir);
+    expect(samples[0]).toMatchObject({ ok: false, code: "output-overflow" });
+    expect(res.lines.at(-1)).toContain('ok="false"');
+    expect(res.lines.at(-1)).toContain('code="output-overflow"');
+  });
+
+  test("drops the write-failed marker on a short spool write without flagging the record", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    const calls = [];
+    const runner = routeRunner(calls, [{ when: isStats, reply: statsReply }]);
+
+    const res = await runPhase("memory", ["--at", "readiness"], {
+      recordDir: dir,
+      runner,
+      sink: () => {},
+      now: () => WORKLOAD_CUTOFF,
+      // every write lands fewer bytes than the line holds
+      write: () => 1,
+    });
+
+    // the marker channel works so the record stays clean, and the
+    // unpersisted sample still fails the step
+    expect(res.exitCode).toBe(1);
+    expect(existsSync(path.join(dir, "memory.ndjson.write-failed"))).toBe(true);
+    const record = JSON.parse(readFileSync(path.join(dir, "observation.json"), "utf8"));
+    expect(record.memorySpoolProblem).toBeUndefined();
+  });
+
+  test("fails the memory phase when neither the spool nor the marker can be written", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    // the marker path holds a directory: the guarded marker create fails
+    mkdirSync(path.join(dir, "memory.ndjson.write-failed"));
+    const calls = [];
+    const runner = routeRunner(calls, [{ when: isStats, reply: statsReply }]);
+
+    const res = await runPhase("memory", ["--at", "readiness"], {
+      recordDir: dir,
+      runner,
+      sink: () => {},
+      now: () => WORKLOAD_CUTOFF,
+      write: () => 0,
+    });
+
+    // no evidence channel survived: the step fails instead of pretending
+    expect(res.exitCode).toBe(1);
+    const record = JSON.parse(readFileSync(path.join(dir, "observation.json"), "utf8"));
+    expect(record.memorySpoolProblem).toBe("write-failed");
+  });
+
+  test("fails the memory phase on the unpersisted sample itself even when the record write fails too", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    // the marker path holds a directory and the record write's temp path is
+    // occupied: neither the marker nor the record rewrite can land, and the
+    // phase's own exit is the last channel standing
+    mkdirSync(path.join(dir, "memory.ndjson.write-failed"));
+    mkdirSync(path.join(dir, `.observation.json.${process.pid}.tmp`));
+    const calls = [];
+    const runner = routeRunner(calls, [{ when: isStats, reply: statsReply }]);
+
+    const res = await runPhase("memory", ["--at", "readiness"], {
+      recordDir: dir,
+      runner,
+      sink: () => {},
+      now: () => WORKLOAD_CUTOFF,
+      write: () => 0,
+    });
+
+    expect(res.exitCode).toBe(1);
+  });
+
+  test("never follows a planted symlink when creating the overflow marker", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    const victim = path.join(dir, "victim.txt");
+    writeFileSync(victim, "keep-me");
+    writeFileSync(memoryFile(dir), `${" ".repeat(262143)}\n`);
+    symlinkSync(victim, path.join(dir, "memory.ndjson.overflow"));
+    const calls = [];
+    const runner = routeRunner(calls, [{ when: isStats, reply: statsReply }]);
+
+    const res = await runPhase("memory", ["--at", "readiness"], {
+      recordDir: dir,
+      runner,
+      sink: () => {},
+      now: () => WORKLOAD_CUTOFF,
+    });
+
+    // the overflow marker cannot be created through the planted link, so
+    // the failure lands on the record flag and the step fails instead of
+    // pretending; the victim file survives byte-identical and the link is
+    // never replaced
+    expect(res.exitCode).toBe(1);
+    const record = JSON.parse(readFileSync(path.join(dir, "observation.json"), "utf8"));
+    expect(record.memorySpoolProblem).toBe("write-failed");
+    expect(readFileSync(victim, "utf8")).toBe("keep-me");
+    expect(lstatSync(path.join(dir, "memory.ndjson.overflow")).isSymbolicLink()).toBe(true);
+  });
+});
+
+describe("workload load-window memory sampling", () => {
+  const isStats = (args) => args[0] === "docker" && args[1] === "stats";
+  const STATS_ROW = `${JSON.stringify({ ID: ID_A.slice(0, 12), MemUsage: "1MiB / 512MiB" })}\n`;
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  const pump = async (v, ms) => {
+    v.advance(ms);
+    await flush();
+  };
+  // a manual virtual clock: timers fire in time order inside advance()
+  function virtualTime() {
+    const state = { nowMs: 0 };
+    const timers = new Map();
+    let seq = 0;
+    return {
+      nowMs: () => state.nowMs,
+      clock: {
+        setTimeout: (fn, ms) => {
+          const handle = { id: seq++, fn, at: state.nowMs + ms };
+          timers.set(handle.id, handle);
+          return handle;
+        },
+        clearTimeout: (handle) => timers.delete(handle.id),
+      },
+      advance: (ms) => {
+        const target = state.nowMs + ms;
+        for (;;) {
+          const due = [...timers.values()]
+            .filter((t) => t.at <= target)
+            .sort((a, b) => a.at - b.at)[0];
+          if (!due) break;
+          timers.delete(due.id);
+          state.nowMs = Math.max(state.nowMs, due.at);
+          due.fn();
+        }
+        state.nowMs = target;
+      },
+    };
+  }
+  const deferred = () => {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+  const argv = (extra = []) => ["--name", "load", ...extra, "--", "node", "load-driver.mjs"];
+  const statsCalls = (calls) => calls.filter((a) => isStats(a));
+
+  function samplingRunner(calls, { child, holdFirstStats = null } = {}) {
+    let statsSeen = 0;
+    return async (args) => {
+      calls.push([...args]);
+      if (isStats(args)) {
+        statsSeen++;
+        if (statsSeen === 1 && holdFirstStats) return holdFirstStats.promise;
+        return reply(STATS_ROW);
+      }
+      return child.promise;
+    };
+  }
+
+  test("runs no stats command and identical window markers without the sampling flag", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const calls = [];
+    const sinkLines = [];
+    const times = ["2026-03-01T11:40:00.000Z", "2026-03-01T11:42:00.000Z"];
+    const runner = async (args) => {
+      calls.push([...args]);
+      return reply("");
+    };
+
+    const res = await runPhase("workload", argv(), {
+      recordDir: dir,
+      runner,
+      sink: (l) => sinkLines.push(l),
+      now: () => times.shift() ?? WORKLOAD_CUTOFF,
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(calls.length).toBe(1);
+    expect(existsSync(path.join(dir, "memory.ndjson"))).toBe(false);
+    expect(sinkLines[0]).toBe(`${PREFIX}window-start name="load" utc="2026-03-01T11:40:00.000Z"`);
+    expect(sinkLines.at(-1)).toBe(
+      `${PREFIX}window-end name="load" utc="2026-03-01T11:42:00.000Z" exit="0"`,
+    );
+    assertContractShape(res.lines);
+  });
+
+  test("samples on the cadence while the child runs and never starts one after it returns", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const calls = [];
+    const child = deferred();
+    const timers = [];
+    const clock = {
+      setTimeout: (fn) => {
+        timers.push(fn);
+        return {};
+      },
+      clearTimeout: () => {},
+    };
+    const runner = samplingRunner(calls, { child });
+
+    const phase = runPhase("workload", argv(["--sample-every-ms", "5000"]), {
+      recordDir: dir,
+      runner,
+      clock,
+      sink: () => {},
+    });
+    let settled = false;
+    phase.then(() => {
+      settled = true;
+    });
+    await flush();
+    timers.shift()(); // tick 0 fires at the window start
+    await flush();
+    // the first sample runs immediately; further samples wait for the cadence
+    expect(statsCalls(calls).length).toBe(1);
+    expect(settled).toBe(false);
+    for (let i = 0; i < 2; i++) {
+      timers.shift()();
+      await flush();
+      expect(statsCalls(calls).length).toBe(2 + i);
+      expect(settled).toBe(false);
+    }
+    // the child returns while a cadence wait is pending
+    child.resolve(reply("", { code: 5 }));
+    const before = statsCalls(calls).length;
+    const res = await phase;
+    expect(statsCalls(calls).length).toBe(before);
+    expect(res.exitCode).toBe(5);
+    expect(
+      res.lines.some((l) => l.includes('window-end name="load"') && l.includes('exit="5"')),
+    ).toBe(true);
+    const samples = readFileSync(path.join(dir, "memory.ndjson"), "utf8").trim().split("\n");
+    expect(samples.length).toBe(3);
+    for (const line of samples) expect(JSON.parse(line).at).toBe("during-load");
+    assertContractShape(res.lines);
+  });
+
+  test("returns only after the in-flight sample finishes once the child is done", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const calls = [];
+    const child = deferred();
+    const heldStats = deferred();
+    const order = [];
+    const clock = {
+      setTimeout: (fn) => {
+        fn();
+        return {};
+      },
+      clearTimeout: () => {},
+    };
+    const runner = samplingRunner(calls, { child, holdFirstStats: heldStats });
+
+    const phase = runPhase("workload", argv(["--sample-every-ms", "5000"]), {
+      recordDir: dir,
+      runner,
+      clock,
+      sink: () => {},
+    });
+    phase.then(() => order.push("phase-returned"));
+    await flush();
+    order.push("stats-in-flight");
+    child.resolve(reply(""));
+    await flush();
+    await flush();
+    // the wrapper must not settle while the sampler is still in flight
+    expect(order).toEqual(["stats-in-flight"]);
+    heldStats.resolve(reply(STATS_ROW));
+    const res = await phase;
+    expect(order).toEqual(["stats-in-flight", "phase-returned"]);
+    assertContractShape(res.lines);
+  });
+
+  test("stops sampling entirely once the 180 second cap from the window start elapses", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const calls = [];
+    const child = deferred();
+    // virtual time: windowStart 0, first tick fires at 0, the cap check
+    // sees 100000 (sampling proceeds), the sample-end read sees 200000 —
+    // every later tick is past the cap
+    const times = [0, 0, 0, 100000];
+    const clock = {
+      setTimeout: (fn) => {
+        fn();
+        return {};
+      },
+      clearTimeout: () => {},
+    };
+    const runner = samplingRunner(calls, { child });
+
+    const phase = runPhase("workload", argv(["--sample-every-ms", "5000"]), {
+      recordDir: dir,
+      runner,
+      clock,
+      nowMs: () => times.shift() ?? 200000,
+      sink: () => {},
+    });
+    await flush();
+    child.resolve(reply(""));
+    const res = await phase;
+
+    // one sample ran inside the cap; every later tick is past it
+    expect(statsCalls(calls).length).toBe(1);
+    expect(res.exitCode).toBe(0);
+    assertContractShape(res.lines);
+  });
+
+  test("ticks the sampler start-to-start from the window start around a two second stats command", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const calls = [];
+    const child = deferred();
+    const starts = [];
+    const v = virtualTime();
+    const runner = async (args) => {
+      calls.push([...args]);
+      if (isStats(args)) {
+        starts.push(v.nowMs());
+        v.advance(2000); // each stats command takes two seconds
+        return reply(STATS_ROW);
+      }
+      return child.promise;
+    };
+
+    const phase = runPhase("workload", argv(["--sample-every-ms", "5000"]), {
+      recordDir: dir,
+      runner,
+      clock: v.clock,
+      nowMs: v.nowMs,
+      sink: () => {},
+    });
+    await pump(v, 0); // tick 0 fires at the window start
+    expect(starts).toEqual([0]);
+    await pump(v, 3000); // reach the 5 s tick
+    expect(starts).toEqual([0, 5000]);
+    await pump(v, 3000); // reach the 10 s tick
+    expect(starts).toEqual([0, 5000, 10000]);
+    child.resolve(reply(""));
+    const res = await phase;
+
+    expect(res.exitCode).toBe(0);
+    assertContractShape(res.lines);
+  });
+
+  test("skips the tick a six second stats command overlaps and resumes at the next start-to-start tick", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const calls = [];
+    const child = deferred();
+    const starts = [];
+    const v = virtualTime();
+    const runner = async (args) => {
+      calls.push([...args]);
+      if (isStats(args)) {
+        starts.push(v.nowMs());
+        v.advance(6000); // a stats command slower than the cadence
+        return reply(STATS_ROW);
+      }
+      return child.promise;
+    };
+
+    const phase = runPhase("workload", argv(["--sample-every-ms", "5000"]), {
+      recordDir: dir,
+      runner,
+      clock: v.clock,
+      nowMs: v.nowMs,
+      sink: () => {},
+    });
+    await pump(v, 0); // tick 0: sample runs 0 s .. 6 s
+    expect(starts).toEqual([0]);
+    // the 5 s tick came due inside the running sample: skipped, the next
+    // sample starts at the 10 s tick
+    await pump(v, 4000);
+    expect(starts).toEqual([0, 10000]);
+    child.resolve(reply(""));
+    const res = await phase;
+
+    expect(res.exitCode).toBe(0);
+    assertContractShape(res.lines);
+  });
+
+  test("bounds the child with --deadline-ms through the runner option", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const calls = [];
+    const runner = async (args, opts = {}) => {
+      calls.push({ args: [...args], deadlineMs: opts.deadlineMs });
+      if (isStats(args)) return reply(STATS_ROW);
+      // a runner honoring the deadline: the hung child dies on the group
+      // and reports the real runner's kill shape (code null, timedOut)
+      return reply("", { code: null, signal: "SIGKILL", timedOut: true });
+    };
+
+    const res = await runPhase(
+      "workload",
+      argv(["--sample-every-ms", "5000", "--deadline-ms", "165000"]),
+      { recordDir: dir, runner, sink: () => {}, nowMs: () => 0 },
+    );
+
+    const childCall = calls.find((c) => !isStats(c.args));
+    expect(childCall.deadlineMs).toBe(165000);
+    expect(res.exitCode).toBe(-1);
+    expect(
+      res.lines.some(
+        (l) =>
+          l.includes("window-end") &&
+          l.includes('exit="-1"') &&
+          l.includes('signal="SIGKILL"') &&
+          l.includes('timeout="true"'),
+      ),
+    ).toBe(true);
+    const record = JSON.parse(readFileSync(path.join(dir, "observation.json"), "utf8"));
+    expect(record.windows[0].exitCode).toBe(-1);
+    expect(record.windows[0].signal).toBe("SIGKILL");
+    expect(record.windows[0].timeout).toBe(true);
+    assertContractShape(res.lines);
+  });
+
+  test("keeps the child deadline-free when the flag is absent", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const calls = [];
+    const runner = async (args, opts = {}) => {
+      calls.push({ args: [...args], deadlineMs: opts.deadlineMs });
+      return reply("");
+    };
+
+    const res = await runPhase("workload", argv(["--sample-every-ms", "5000"]), {
+      recordDir: dir,
+      runner,
+      sink: () => {},
+      nowMs: () => 0,
+    });
+
+    expect(calls.find((c) => !isStats(c.args)).deadlineMs).toBe(null);
+    expect(res.exitCode).toBe(0);
+    assertContractShape(res.lines);
+  });
+
+  test("prints the deadline usage error, drops the deadline and still runs the child", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const calls = [];
+    const runner = async (args, opts = {}) => {
+      calls.push({ args: [...args], deadlineMs: opts.deadlineMs });
+      return reply("");
+    };
+
+    const res = await runPhase("workload", argv(["--deadline-ms", "99"]), {
+      recordDir: dir,
+      runner,
+      sink: () => {},
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(res.lines.some((l) => l.startsWith(PREFIX + "usage-error deadline-invalid"))).toBe(true);
+    expect(calls.find((c) => !isStats(c.args)).deadlineMs).toBe(null);
+    expect(calls.length).toBe(1);
+    assertContractShape(res.lines);
+  });
+
+  test("prints window-end before the pending sample drains and reads endUtc before that line", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const calls = [];
+    const sinkLines = [];
+    const child = deferred();
+    const heldStats = deferred();
+    // now() reads in order: window start, pending sample utc, window end
+    const times = [
+      "2026-03-01T11:40:00.000Z",
+      "2026-03-01T11:41:00.000Z",
+      "2026-03-01T11:42:00.000Z",
+    ];
+    const clock = {
+      setTimeout: (fn) => {
+        fn();
+        return {};
+      },
+      clearTimeout: () => {},
+    };
+    const runner = samplingRunner(calls, { child, holdFirstStats: heldStats });
+
+    const phase = runPhase("workload", argv(["--sample-every-ms", "5000"]), {
+      recordDir: dir,
+      runner,
+      clock,
+      now: () => times.shift() ?? WORKLOAD_CUTOFF,
+      sink: (l) => sinkLines.push(l),
+    });
+    await flush();
+    child.resolve(reply(""));
+    // the wrapper must close the window before the sampler drains
+    await flush();
+    await flush();
+    expect(sinkLines.some((l) => l.includes("window-end"))).toBe(true);
+    expect(sinkLines.some((l) => l.startsWith(PREFIX + "memory-sample "))).toBe(false);
+    heldStats.resolve(reply(STATS_ROW));
+    const res = await phase;
+
+    const endLine = sinkLines.find((l) => l.includes("window-end"));
+    const sampleLine = sinkLines.find((l) => l.startsWith(PREFIX + "memory-sample "));
+    expect(sinkLines.indexOf(endLine)).toBeLessThan(sinkLines.indexOf(sampleLine));
+    expect(endLine).toContain('utc="2026-03-01T11:42:00.000Z"');
+    expect(sampleLine).toContain('utc="2026-03-01T11:41:00.000Z"');
+    expect(res.exitCode).toBe(0);
+    const record = JSON.parse(readFileSync(path.join(dir, "observation.json"), "utf8"));
+    expect(record.windows[0].endUtc).toBe("2026-03-01T11:42:00.000Z");
+  });
+
+  test("propagates a child-runner rejection after stopping the sampler without a window-end", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const calls = [];
+    const sinkLines = [];
+    const child = deferred();
+    const timers = [];
+    const clock = {
+      setTimeout: (fn) => {
+        timers.push(fn);
+        return {};
+      },
+      clearTimeout: () => {},
+    };
+    const runner = samplingRunner(calls, { child });
+
+    const phase = runPhase("workload", argv(["--sample-every-ms", "5000"]), {
+      recordDir: dir,
+      runner,
+      clock,
+      sink: (l) => sinkLines.push(l),
+    });
+    await flush();
+    timers.shift()(); // tick 0 fires at the window start
+    await flush();
+    expect(statsCalls(calls).length).toBe(1);
+    child.reject(new Error("runner exploded"));
+
+    await expect(phase).rejects.toThrow("runner exploded");
+    // a rejected child run never closes its window
+    expect(sinkLines.some((l) => l.includes("window-end"))).toBe(false);
+    // the sampler stopped with the child: pumping every pending cadence
+    // timer, even far past the 180 s cap, starts no further stats call
+    const before = statsCalls(calls).length;
+    while (timers.length) timers.shift()();
+    await flush();
+    await flush();
+    expect(statsCalls(calls).length).toBe(before);
+  });
+
+  test("clears the pending cadence timer when the child settles mid-cadence", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const calls = [];
+    const child = deferred();
+    const armed = new Set();
+    const clock = {
+      setTimeout: (fn) => {
+        const handle = { fn };
+        armed.add(handle);
+        return handle;
+      },
+      clearTimeout: (handle) => {
+        armed.delete(handle);
+      },
+    };
+    const runner = samplingRunner(calls, { child });
+
+    const phase = runPhase("workload", argv(["--sample-every-ms", "5000"]), {
+      recordDir: dir,
+      runner,
+      clock,
+      sink: () => {},
+    });
+    await flush();
+    expect(armed.size).toBe(1);
+    child.resolve(reply(""));
+    const res = await phase;
+
+    expect(res.exitCode).toBe(0);
+    // the sampler's cadence timer holds no armed handle after the child
+    // settles: the workload process cannot linger one cadence past window-end
+    expect(armed.size).toBe(0);
+  });
+
+  test("gives the tick due at 176 seconds only the two seconds of budget left after the reap reserve", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const calls = [];
+    const deadlines = [];
+    const child = deferred();
+    const clockTime = { now: 0 };
+    const timers = [];
+    const clock = {
+      setTimeout: (fn, ms) => {
+        timers.push({ fn, at: clockTime.now + ms });
+        return {};
+      },
+      clearTimeout: () => {},
+    };
+    const advanceTo = async (target) => {
+      for (;;) {
+        const index = timers.findIndex((t) => t.at <= target);
+        if (index === -1) break;
+        const [timer] = timers.splice(index, 1);
+        clockTime.now = Math.max(clockTime.now, timer.at);
+        timer.fn();
+        await flush();
+      }
+      clockTime.now = target;
+      await flush();
+    };
+    const runner = async (args, opts = {}) => {
+      calls.push([...args]);
+      if (isStats(args)) {
+        deadlines.push(opts.deadlineMs);
+        return reply(STATS_ROW);
+      }
+      return child.promise;
+    };
+
+    const phase = runPhase("workload", argv(["--sample-every-ms", "1000"]), {
+      recordDir: dir,
+      runner,
+      clock,
+      nowMs: () => clockTime.now,
+      sink: () => {},
+    });
+    await advanceTo(176000); // ticks 0..176 fire; the last one runs with 2 s left
+    expect(statsCalls(calls).length).toBe(177);
+    expect(deadlines.at(-1)).toBe(2000);
+    child.resolve(reply(""));
+    const res = await phase;
+
+    expect(res.exitCode).toBe(0);
+    assertContractShape(res.lines);
+  });
+
+  test("skips the tick due at 178 seconds, whose budget the reap reserve exhausts", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const calls = [];
+    const deadlines = [];
+    const child = deferred();
+    const clockTime = { now: 0 };
+    const timers = [];
+    const clock = {
+      setTimeout: (fn, ms) => {
+        timers.push({ fn, at: clockTime.now + ms });
+        return {};
+      },
+      clearTimeout: () => {},
+    };
+    const advanceTo = async (target) => {
+      for (;;) {
+        const index = timers.findIndex((t) => t.at <= target);
+        if (index === -1) break;
+        const [timer] = timers.splice(index, 1);
+        clockTime.now = Math.max(clockTime.now, timer.at);
+        timer.fn();
+        await flush();
+      }
+      clockTime.now = target;
+      await flush();
+    };
+    const runner = async (args, opts = {}) => {
+      calls.push([...args]);
+      if (isStats(args)) {
+        deadlines.push(opts.deadlineMs);
+        return reply(STATS_ROW);
+      }
+      return child.promise;
+    };
+
+    const phase = runPhase("workload", argv(["--sample-every-ms", "1000"]), {
+      recordDir: dir,
+      runner,
+      clock,
+      nowMs: () => clockTime.now,
+      sink: () => {},
+    });
+    await advanceTo(177000); // ticks 0..177 fire; the last runs with 1 s left
+    expect(statsCalls(calls).length).toBe(178);
+    expect(deadlines.at(-1)).toBe(1000);
+    await advanceTo(178000); // the 178 s tick has no usable budget: skipped
+    expect(statsCalls(calls).length).toBe(178);
+    child.resolve(reply(""));
+    const res = await phase;
+
+    expect(res.exitCode).toBe(0);
+    assertContractShape(res.lines);
+  });
+
+  test("keeps the sampler's persistence flag on the record through the window-end write", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    // the spool write lands short and the marker cannot be created either:
+    // the sampler's only channel is the wrapper's own record write
+    mkdirSync(path.join(dir, "memory.ndjson.write-failed"));
+    const calls = [];
+    const sinkLines = [];
+    const child = deferred();
+    const timers = [];
+    const clock = {
+      setTimeout: (fn) => {
+        timers.push(fn);
+        return {};
+      },
+      clearTimeout: () => {},
+    };
+    const runner = samplingRunner(calls, { child });
+    const times = ["2026-03-01T11:40:00.000Z", "2026-03-01T11:42:00.000Z"];
+
+    const phase = runPhase("workload", argv(["--sample-every-ms", "5000"]), {
+      recordDir: dir,
+      runner,
+      clock,
+      now: () => times.shift() ?? WORKLOAD_CUTOFF,
+      sink: (l) => sinkLines.push(l),
+      // every spool write lands short: the sampler's append fails
+      write: () => 0,
+    });
+    await flush();
+    timers.shift()(); // tick 0 fires at the window start
+    await flush();
+    child.resolve(reply(""));
+    const res = await phase;
+
+    expect(res.exitCode).toBe(0);
+    expect(sinkLines.some((l) => l.includes("window-end"))).toBe(true);
+    // the flag the sampler raised survives the wrapper's own record write
+    const record = JSON.parse(readFileSync(path.join(dir, "observation.json"), "utf8"));
+    expect(record.memorySpoolProblem).toBe("write-failed");
+
+    // sustained finalize over that record rejects on the persisted flag
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    writeFileSync(resultFile(dir), validLoadResult());
+    const finalizeRoutes = [
+      { when: isPs, reply: reply(`${JSON.stringify(psRow(ID_A))}\n`) },
+      { when: (args) => isInspect(args, ID_A), reply: reply(inspectJson(ID_A)) },
+      {
+        when: isLogs,
+        reply: reply(
+          pinoLine(
+            30,
+            "incoming request",
+            { reqId: 10, req: { method: "GET", url: "/units" } },
+            "2026-03-01T11:41:00.000Z",
+          ),
+        ),
+      },
+      { when: isReplay, reply: reply("") },
+      { when: isDown, reply: reply("") },
+    ];
+    const fin = await finalize([], {
+      recordDir: dir,
+      runner: routeRunner([], finalizeRoutes),
+      capture: captureFake([]),
+      env: { COMPOSE_E2E_MODE: "sustained-load" },
+    });
+    const loadLine = fin.lines.find((l) => l.startsWith(PREFIX + "load-verdict "));
+    expect(loadLine).toContain("REJECTED");
+    expect(loadLine).toContain('reason="spool-write-failed"');
+    expect(fin.exitCode).toBe(1);
+    assertContractShape(fin.lines);
+  });
+
+  test("fails the wrapper when the sampler flag cannot be persisted on a clean child exit", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    // the spool write lands short, the marker path is occupied, and the
+    // record write's temp path is occupied too: no evidence channel lands
+    mkdirSync(path.join(dir, "memory.ndjson.write-failed"));
+    mkdirSync(path.join(dir, `.observation.json.${process.pid}.tmp`));
+    const calls = [];
+    const child = deferred();
+    const timers = [];
+    const clock = {
+      setTimeout: (fn) => {
+        timers.push(fn);
+        return {};
+      },
+      clearTimeout: () => {},
+    };
+    const runner = samplingRunner(calls, { child });
+    const times = ["2026-03-01T11:40:00.000Z", "2026-03-01T11:42:00.000Z"];
+
+    const phase = runPhase("workload", argv(["--sample-every-ms", "5000"]), {
+      recordDir: dir,
+      runner,
+      clock,
+      now: () => times.shift() ?? WORKLOAD_CUTOFF,
+      sink: () => {},
+      write: () => 0,
+    });
+    await flush();
+    timers.shift()(); // tick 0 fires at the window start
+    await flush();
+    child.resolve(reply(""));
+    const res = await phase;
+
+    // a clean child exit must never report success when even the flag
+    // write failed
+    expect(res.exitCode).toBe(1);
+    expect(
+      res.lines.some((l) => l.startsWith(`${PREFIX}record-write-failed code="write-failed"`)),
+    ).toBe(true);
+    assertContractShape(res.lines);
+  });
+
+  test("never masks a nonzero child exit with the flag-write failure", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    mkdirSync(path.join(dir, "memory.ndjson.write-failed"));
+    mkdirSync(path.join(dir, `.observation.json.${process.pid}.tmp`));
+    const calls = [];
+    const child = deferred();
+    const timers = [];
+    const clock = {
+      setTimeout: (fn) => {
+        timers.push(fn);
+        return {};
+      },
+      clearTimeout: () => {},
+    };
+    const runner = samplingRunner(calls, { child });
+    const times = ["2026-03-01T11:40:00.000Z", "2026-03-01T11:42:00.000Z"];
+
+    const phase = runPhase("workload", argv(["--sample-every-ms", "5000"]), {
+      recordDir: dir,
+      runner,
+      clock,
+      now: () => times.shift() ?? WORKLOAD_CUTOFF,
+      sink: () => {},
+      write: () => 0,
+    });
+    await flush();
+    timers.shift()(); // tick 0 fires at the window start
+    await flush();
+    child.resolve(reply("", { code: 3 }));
+    const res = await phase;
+
+    // the child's own nonzero exit is the verdict; the flag-write failure
+    // never masks it
+    expect(res.exitCode).toBe(3);
+    assertContractShape(res.lines);
+  });
+
+  test("prints the usage error and still runs the child for an out-of-band cadence value", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord({ windows: [] }));
+    const calls = [];
+    const runner = async (args) => {
+      calls.push([...args]);
+      return reply("");
+    };
+
+    const res = await runPhase("workload", argv(["--sample-every-ms", "99"]), {
+      recordDir: dir,
+      runner,
+      sink: () => {},
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(res.lines.some((l) => l.startsWith(PREFIX + "usage-error sample-every-invalid"))).toBe(
+      true,
+    );
+    expect(calls.length).toBe(1);
+    expect(existsSync(path.join(dir, "memory.ndjson"))).toBe(false);
+    assertContractShape(res.lines);
+  });
+});
+
+describe("finalize sustained-load mode", () => {
+  const SUSTAINED_TS = "2026-03-01T11:41:00.000Z";
+  const MIB = (n) => n * 1024 * 1024;
+  const memoryFile = (dir) => path.join(dir, "memory.ndjson");
+
+  function sustainedRecord(overrides = {}) {
+    return baseRecord({
+      windows: [
+        {
+          name: "load",
+          startUtc: "2026-03-01T11:40:00.000Z",
+          endUtc: "2026-03-01T11:42:00.000Z",
+          exitCode: 0,
+        },
+      ],
+      ...overrides,
+    });
+  }
+
+  function sustainedLogsStdout() {
+    return pinoLine(
+      30,
+      "incoming request",
+      { reqId: 10, req: { method: "GET", url: "/units" } },
+      SUSTAINED_TS,
+    );
+  }
+
+  function memorySampleLine(at, usageBytes, utc, overrides = {}) {
+    return (
+      JSON.stringify({
+        utc,
+        at,
+        id: ID_A,
+        usageBytes,
+        limitBytes: MIB(512),
+        ok: true,
+        code: null,
+        ...overrides,
+      }) + "\n"
+    );
+  }
+
+  function completeMemorySpool() {
+    return (
+      memorySampleLine("readiness", MIB(100), "2026-03-01T11:39:00.000Z") +
+      memorySampleLine("during-load", MIB(100), "2026-03-01T11:41:00.000Z") +
+      memorySampleLine("drain", MIB(120), "2026-03-01T11:45:00.000Z")
+    );
+  }
+
+  function loadVerdictLine(lines) {
+    return lines.find((l) => l.startsWith(PREFIX + "load-verdict "));
+  }
+  function loadVerdictValue(lines) {
+    return loadVerdictLine(lines)?.split(" ")[2] ?? null;
+  }
+  function loadReasonValue(lines) {
+    const m = loadVerdictLine(lines)?.match(/reason="([A-Za-z0-9_-]+)"/);
+    return m ? m[1] : null;
+  }
+
+  async function sustainedFinalize({
+    record = sustainedRecord(),
+    spool = completeMemorySpool(),
+    argv = ["--mode", "sustained-load"],
+    runnerRoutes = null,
+    result = validLoadResult(),
+  } = {}) {
+    const dir = tmpDir();
+    writeRecordFile(dir, record);
+    if (spool !== null) writeFileSync(memoryFile(dir), spool);
+    if (result !== null) writeFileSync(resultFile(dir), result);
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(
+      log,
+      runnerRoutes ?? cleanRoutes({ logsStdout: sustainedLogsStdout() }),
+    );
+    const res = await finalize(argv, { recordDir: dir, runner, capture: captureFake([]) });
+    return { ...res, dir, log };
+  }
+
+  test("passes the load verdict and exits zero on a clean probe fixture", async () => {
+    const res = await sustainedFinalize({});
+
+    expect(res.exitCode).toBe(0);
+    expect(loadVerdictValue(res.lines)).toBe("PASS");
+    expect(verdictValue(res.lines)).toBe("PASS");
+    expect(budgetVerdictValue(res.lines)).toBe("PASS");
+    const coverage = res.lines.find((l) => l.startsWith(PREFIX + "budget-coverage "));
+    expect(coverage).toContain('expected="load"');
+    expect(res.lines.filter((l) => l.startsWith(PREFIX + "memory-sample ")).length).toBe(3);
+    const evidence = res.lines.find((l) => l.startsWith(PREFIX + "memory-evidence "));
+    expect(evidence).toContain('complete="true"');
+    expect(evidence).toContain('missing=""');
+    const record = JSON.parse(readFileSync(path.join(res.dir, "observation.json"), "utf8"));
+    expect(record.loadVerdict).toBe("PASS");
+    expect(record.budgetVerdict).toBe("PASS");
+    assertContractShape(res.lines);
+  });
+
+  test("normalizes the sustained mode casing like the GitHub expression comparison", async () => {
+    const res = await sustainedFinalize({ argv: ["--mode", "Sustained-Load"] });
+
+    expect(res.exitCode).toBe(0);
+    expect(loadVerdictValue(res.lines)).toBe("PASS");
+    assertContractShape(res.lines);
+  });
+
+  test("rejects the load verdict when the readiness sample is missing", async () => {
+    const spool =
+      memorySampleLine("during-load", MIB(100), "2026-03-01T11:41:00.000Z") +
+      memorySampleLine("drain", MIB(120), "2026-03-01T11:45:00.000Z");
+    const res = await sustainedFinalize({ spool });
+
+    expect(res.exitCode).toBe(1);
+    expect(verdictValue(res.lines)).toBe("PASS");
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("memory-readiness-missing");
+    const evidence = res.lines.find((l) => l.startsWith(PREFIX + "memory-evidence "));
+    expect(evidence).toContain('missing="readiness"');
+    assertContractShape(res.lines);
+  });
+
+  test("rejects the load verdict when the during-load sample is missing", async () => {
+    const spool =
+      memorySampleLine("readiness", MIB(100), "2026-03-01T11:39:00.000Z") +
+      memorySampleLine("drain", MIB(120), "2026-03-01T11:45:00.000Z");
+    const res = await sustainedFinalize({ spool });
+
+    expect(res.exitCode).toBe(1);
+    expect(loadReasonValue(res.lines)).toBe("memory-during-load-missing");
+    assertContractShape(res.lines);
+  });
+
+  test("rejects the load verdict when the drain sample is missing", async () => {
+    const spool =
+      memorySampleLine("readiness", MIB(100), "2026-03-01T11:39:00.000Z") +
+      memorySampleLine("during-load", MIB(100), "2026-03-01T11:41:00.000Z");
+    const res = await sustainedFinalize({ spool });
+
+    expect(res.exitCode).toBe(1);
+    expect(loadReasonValue(res.lines)).toBe("memory-drain-missing");
+    assertContractShape(res.lines);
+  });
+
+  test("rejects the load verdict on a nonzero load window exit while the budget still passes", async () => {
+    const res = await sustainedFinalize({
+      record: sustainedRecord({
+        windows: [
+          {
+            name: "load",
+            startUtc: "2026-03-01T11:40:00.000Z",
+            endUtc: "2026-03-01T11:42:00.000Z",
+            exitCode: 7,
+          },
+        ],
+      }),
+    });
+
+    expect(res.exitCode).toBe(1);
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("load-exit-nonzero");
+    expect(budgetVerdictValue(res.lines)).toBe("PASS");
+    assertContractShape(res.lines);
+  });
+
+  test("records a wrapper deadline kill as a timeout window the load verdict rejects as nonzero", async () => {
+    const res = await sustainedFinalize({
+      record: sustainedRecord({
+        windows: [
+          {
+            name: "load",
+            startUtc: "2026-03-01T11:40:00.000Z",
+            endUtc: "2026-03-01T11:42:00.000Z",
+            exitCode: -1,
+            signal: "SIGKILL",
+            timeout: true,
+          },
+        ],
+      }),
+    });
+
+    expect(res.exitCode).toBe(1);
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("load-exit-nonzero");
+    assertContractShape(res.lines);
+  });
+
+  test("rejects the load verdict when the load window exit is unconfirmed", async () => {
+    const res = await sustainedFinalize({
+      record: sustainedRecord({
+        windows: [
+          {
+            name: "load",
+            startUtc: "2026-03-01T11:40:00.000Z",
+            endUtc: "2026-03-01T11:42:00.000Z",
+            exitCode: null,
+          },
+        ],
+      }),
+    });
+
+    expect(res.exitCode).toBe(1);
+    expect(verdictValue(res.lines)).toBe("PASS");
+    expect(budgetVerdictValue(res.lines)).toBe("PASS");
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("load-exit-unconfirmed");
+    assertContractShape(res.lines);
+  });
+
+  test("treats an externally killed load window as unconfirmed even without a wrapper timeout", async () => {
+    const res = await sustainedFinalize({
+      record: sustainedRecord({
+        windows: [
+          {
+            name: "load",
+            startUtc: "2026-03-01T11:40:00.000Z",
+            endUtc: "2026-03-01T11:42:00.000Z",
+            exitCode: -1,
+            signal: "SIGKILL",
+          },
+        ],
+      }),
+    });
+
+    expect(res.exitCode).toBe(1);
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("load-exit-unconfirmed");
+    assertContractShape(res.lines);
+  });
+
+  test("rejects the load verdict for an unexplained load window gap", async () => {
+    const res = await sustainedFinalize({ record: sustainedRecord({ windows: [] }) });
+
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("window-gap");
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("window-load-gap");
+    assertContractShape(res.lines);
+  });
+
+  test("rejects the load verdict for an interrupted load window", async () => {
+    const res = await sustainedFinalize({
+      record: sustainedRecord({
+        windows: [{ name: "load", startUtc: SUSTAINED_TS, endUtc: null, exitCode: null }],
+      }),
+    });
+
+    expect(res.exitCode).toBe(1);
+    expect(budgetReasonValue(res.lines)).toBe("window-interrupted");
+    expect(loadReasonValue(res.lines)).toBe("window-load-interrupted");
+    assertContractShape(res.lines);
+  });
+
+  test("rejects the budget on zero traffic inside the load window", async () => {
+    const res = await sustainedFinalize({
+      runnerRoutes: cleanRoutes({ logsStdout: cleanLogsStdout() }),
+    });
+
+    // cleanLogsStdout carries traffic only inside the bdd/spec windows; the
+    // load window holds none
+    expect(res.exitCode).toBe(1);
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("no-traffic");
+    assertContractShape(res.lines);
+  });
+
+  test("complete is false whenever a spool problem exists and the verdict names it", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, sustainedRecord());
+    writeFileSync(memoryFile(dir), completeMemorySpool());
+    writeFileSync(path.join(dir, "memory.ndjson.overflow"), "");
+    writeFileSync(resultFile(dir), validLoadResult());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: sustainedLogsStdout() }));
+
+    const res = await finalize(["--mode", "sustained-load"], {
+      recordDir: dir,
+      runner,
+      capture: captureFake([]),
+    });
+
+    const evidence = res.lines.find((l) => l.startsWith(PREFIX + "memory-evidence "));
+    // complete is false whenever a spool problem exists, and the load
+    // verdict names that problem as its reason
+    expect(evidence).toContain('complete="false"');
+    expect(evidence).toContain('reason="spool-overflow"');
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("spool-overflow");
+    expect(res.exitCode).toBe(1);
+    assertContractShape(res.lines);
+  });
+
+  test("fails closed when the memory spool path holds a directory", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, sustainedRecord());
+    mkdirSync(memoryFile(dir));
+    writeFileSync(resultFile(dir), validLoadResult());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: sustainedLogsStdout() }));
+
+    const res = await finalize(["--mode", "sustained-load"], {
+      recordDir: dir,
+      runner,
+      capture: captureFake([]),
+    });
+
+    const evidence = res.lines.find((l) => l.startsWith(PREFIX + "memory-evidence "));
+    expect(evidence).toContain('complete="false"');
+    expect(evidence).toContain('reason="spool-unreadable"');
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("spool-unreadable");
+    expect(res.exitCode).toBe(1);
+    assertContractShape(res.lines);
+  });
+
+  test("picks spool-unreadable over spool-overflow when both spool problems exist", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, sustainedRecord());
+    mkdirSync(memoryFile(dir));
+    writeFileSync(path.join(dir, "memory.ndjson.overflow"), "");
+    writeFileSync(resultFile(dir), validLoadResult());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: sustainedLogsStdout() }));
+
+    const res = await finalize(["--mode", "sustained-load"], {
+      recordDir: dir,
+      runner,
+      capture: captureFake([]),
+    });
+
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("spool-unreadable");
+    assertContractShape(res.lines);
+  });
+
+  test("rejects the load verdict on corrupt spool evidence but not on a failed measurement", async () => {
+    const measured =
+      memorySampleLine("readiness", MIB(100), "2026-03-01T11:39:00.000Z") +
+      // a failed measurement with a real code: not corrupt, but the
+      // during-load phase then lacks a valid sample
+      memorySampleLine("during-load", MIB(100), "2026-03-01T11:41:00.000Z", {
+        ok: false,
+        code: "exit-1",
+        usageBytes: null,
+      }) +
+      memorySampleLine("drain", MIB(120), "2026-03-01T11:45:00.000Z");
+    const measuredRes = await sustainedFinalize({ spool: measured });
+    expect(loadReasonValue(measuredRes.lines)).toBe("memory-during-load-missing");
+
+    // the same phases with one corrupt line instead: the corrupt-evidence
+    // reason outranks the missing phase
+    const corrupt =
+      memorySampleLine("readiness", MIB(100), "2026-03-01T11:39:00.000Z") +
+      memorySampleLine("during-load", MIB(100), "2026-03-01T11:41:00.000Z") +
+      memorySampleLine("drain", MIB(120), "2026-03-01T11:45:00.000Z", {
+        usageBytes: "not-a-number",
+      });
+    const res = await sustainedFinalize({ spool: corrupt });
+    const evidence = res.lines.find((l) => l.startsWith(PREFIX + "memory-evidence "));
+    expect(evidence).toContain('complete="false"');
+    expect(evidence).toContain('reason="spool-invalid"');
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("spool-invalid");
+    expect(res.exitCode).toBe(1);
+    assertContractShape(res.lines);
+  });
+
+  test("rejects the load verdict when the write-failed marker exists", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, sustainedRecord());
+    writeFileSync(memoryFile(dir), completeMemorySpool());
+    writeFileSync(path.join(dir, "memory.ndjson.write-failed"), "");
+    writeFileSync(resultFile(dir), validLoadResult());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: sustainedLogsStdout() }));
+
+    const res = await finalize(["--mode", "sustained-load"], {
+      recordDir: dir,
+      runner,
+      capture: captureFake([]),
+    });
+
+    const evidence = res.lines.find((l) => l.startsWith(PREFIX + "memory-evidence "));
+    expect(evidence).toContain('complete="false"');
+    expect(evidence).toContain('reason="spool-write-failed"');
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("spool-write-failed");
+    expect(res.exitCode).toBe(1);
+    assertContractShape(res.lines);
+  });
+
+  test("treats a sample naming another container as corrupt evidence", async () => {
+    const spool =
+      memorySampleLine("readiness", MIB(100), "2026-03-01T11:39:00.000Z") +
+      memorySampleLine("during-load", MIB(100), "2026-03-01T11:41:00.000Z") +
+      memorySampleLine("drain", MIB(120), "2026-03-01T11:45:00.000Z", { id: ID_B });
+    const res = await sustainedFinalize({ spool });
+
+    const sampleLines = res.lines.filter((l) => l.startsWith(PREFIX + "memory-sample "));
+    expect(sampleLines.at(-1)).toContain('ok="false"');
+    expect(sampleLines.at(-1)).toContain('code="invalid"');
+    const evidence = res.lines.find((l) => l.startsWith(PREFIX + "memory-evidence "));
+    expect(evidence).toContain('complete="false"');
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("spool-invalid");
+    assertContractShape(res.lines);
+  });
+
+  test("marks an ok spool record without usage bytes as invalid", async () => {
+    const spool =
+      memorySampleLine("readiness", MIB(100), "2026-03-01T11:39:00.000Z") +
+      memorySampleLine("during-load", MIB(100), "2026-03-01T11:41:00.000Z") +
+      memorySampleLine("drain", MIB(120), "2026-03-01T11:45:00.000Z", { usageBytes: null });
+    const res = await sustainedFinalize({ spool });
+
+    const sampleLines = res.lines.filter((l) => l.startsWith(PREFIX + "memory-sample "));
+    expect(sampleLines.at(-1)).toContain('ok="false"');
+    expect(sampleLines.at(-1)).toContain('code="invalid"');
+    const summary = res.lines.find((l) => l.startsWith(PREFIX + "memory-summary "));
+    expect(summary).toContain('valid="2"');
+    expect(summary).toContain('failed="1"');
+    assertContractShape(res.lines);
+  });
+
+  test("prints utc=none for an unparsable spool line", async () => {
+    const res = await sustainedFinalize({ spool: completeMemorySpool() + "garbage-line\n" });
+
+    const sampleLines = res.lines.filter((l) => l.startsWith(PREFIX + "memory-sample "));
+    expect(sampleLines.at(-1)).toContain('utc="none"');
+    expect(sampleLines.at(-1)).not.toContain('utc="null"');
+    assertContractShape(res.lines);
+  });
+
+  test("caps the printed memory-sample lines at 200 and counts the omitted remainder", async () => {
+    const spool =
+      memorySampleLine("readiness", MIB(100), "2026-03-01T11:39:00.000Z") +
+      memorySampleLine("drain", MIB(120), "2026-03-01T11:45:00.000Z") +
+      Array.from({ length: 201 }, (_, i) =>
+        memorySampleLine(
+          "during-load",
+          MIB(100 + i),
+          `2026-03-01T11:41:00.${String(i + 1).padStart(3, "0")}Z`,
+        ),
+      ).join("");
+    const res = await sustainedFinalize({ spool });
+
+    const sampleLines = res.lines.filter((l) => l.startsWith(PREFIX + "memory-sample "));
+    expect(sampleLines.length).toBe(200);
+    const omitted = res.lines.find((l) => l.startsWith(PREFIX + "memory-sample-omitted "));
+    expect(omitted).toContain('count="3"');
+    const summary = res.lines.find((l) => l.startsWith(PREFIX + "memory-summary "));
+    expect(summary).toContain('samples="203"');
+    expect(summary).toContain('duringLoadSamples="201"');
+    assertContractShape(res.lines);
+  });
+
+  test("reports negative headroom when peak usage exceeds the limit", async () => {
+    const spool =
+      memorySampleLine("readiness", MIB(100), "2026-03-01T11:39:00.000Z") +
+      memorySampleLine("during-load", MIB(640), "2026-03-01T11:41:00.000Z") +
+      memorySampleLine("drain", MIB(640), "2026-03-01T11:45:00.000Z");
+    const res = await sustainedFinalize({ spool });
+
+    const summary = res.lines.find((l) => l.startsWith(PREFIX + "memory-summary "));
+    expect(summary).toContain(`peakBytes="${MIB(640)}"`);
+    expect(summary).toContain(`headroomBytes="${MIB(512) - MIB(640)}"`);
+    expect(summary).toContain('headroomPct="-25.0"');
+    assertContractShape(res.lines);
+  });
+
+  test("keeps the load verdict in the documented order and fails on restart evidence", async () => {
+    const res = await sustainedFinalize({
+      record: sustainedRecord({
+        boot: { ...sustainedRecord().boot, restartCount: 1 },
+      }),
+    });
+
+    expect(res.exitCode).toBe(1);
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("stability-UNSTABLE");
+    expect(verdictValue(res.lines)).toBe("UNSTABLE");
+    const indexOf = (marker) => res.lines.findIndex((l) => l.startsWith(PREFIX + marker));
+    expect(indexOf("budget-verdict")).toBeLessThan(indexOf("load-verdict"));
+    expect(indexOf("load-verdict")).toBeLessThan(indexOf("restart-evidence"));
+    expect(indexOf("restart-evidence")).toBeLessThan(indexOf("verdict"));
+    assertContractShape(res.lines);
+  });
+
+  test("fails on an oom-killed boot with the load verdict naming the stability gate", async () => {
+    const res = await sustainedFinalize({
+      record: sustainedRecord({
+        boot: { ...sustainedRecord().boot, oomKilled: true },
+      }),
+    });
+
+    expect(res.exitCode).toBe(1);
+    expect(verdictValue(res.lines)).toBe("UNSTABLE");
+    expect(res.lines.some((l) => l.includes('restart-evidence kind="oom-killed"'))).toBe(true);
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("stability-UNSTABLE");
+    assertContractShape(res.lines);
+  });
+
+  test("flags an unhealthy final state and still fails the job in sustained mode", async () => {
+    const routes = [
+      { when: isPs, reply: reply(`${JSON.stringify(psRow(ID_A))}\n`) },
+      {
+        when: (args) => isInspect(args, ID_A),
+        reply: reply(
+          inspectJson(ID_A, { State: { Health: { Status: "unhealthy", FailingStreak: 2 } } }),
+        ),
+      },
+      { when: isLogs, reply: reply(sustainedLogsStdout()) },
+      { when: isReplay, reply: reply("") },
+      { when: isDown, reply: reply("") },
+    ];
+    const res = await sustainedFinalize({ runnerRoutes: routes });
+
+    expect(res.exitCode).toBe(1);
+    expect(verdictValue(res.lines)).toBe("PASS");
+    expect(res.lines.some((l) => l.startsWith(PREFIX + "abnormal-final-state true"))).toBe(true);
+    expect(loadVerdictValue(res.lines)).toBe("PASS");
+    assertContractShape(res.lines);
+  });
+
+  test("rejects the budget on a 429 pair inside the load window and exits nonzero", async () => {
+    const throttled =
+      sustainedLogsStdout() +
+      pinoLine(
+        30,
+        "incoming request",
+        { reqId: 20, req: { method: "GET", url: "/units" } },
+        SUSTAINED_TS,
+      ) +
+      pinoLine(
+        30,
+        "request rejected",
+        {
+          reqId: 20,
+          err: { type: "Error", message: "Rate limit exceeded, retry in 59s", statusCode: 429 },
+        },
+        SUSTAINED_TS,
+      ) +
+      pinoLine(
+        30,
+        "request completed",
+        { reqId: 20, res: { statusCode: 429 }, responseTime: 2 },
+        SUSTAINED_TS,
+      );
+    const res = await sustainedFinalize({ runnerRoutes: cleanRoutes({ logsStdout: throttled }) });
+
+    expect(res.exitCode).toBe(1);
+    expect(verdictValue(res.lines)).toBe("PASS");
+    expect(budgetVerdictValue(res.lines)).toBe("REJECTED");
+    expect(budgetReasonValue(res.lines)).toBe("server-429-completions");
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("budget-REJECTED");
+    const indexOf = (marker) => res.lines.findIndex((l) => l.startsWith(PREFIX + marker));
+    expect(indexOf("budget-verdict")).toBeLessThan(indexOf("load-verdict"));
+    expect(indexOf("load-verdict")).toBeLessThan(indexOf("verdict"));
+    assertContractShape(res.lines);
+  });
+
+  test("rejects the load verdict for a not-attempted boot even with complete memory and result evidence", async () => {
+    const res = await sustainedFinalize({
+      record: sustainedRecord({ bootAttempted: false, boot: null, capturePid: undefined }),
+      runnerRoutes: cleanRoutes({ psStdout: "", logsStdout: sustainedLogsStdout() }),
+    });
+
+    expect(res.exitCode).toBe(1);
+    expect(verdictValue(res.lines)).toBe("NOT_ATTEMPTED");
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("stability-NOT_ATTEMPTED");
+    assertContractShape(res.lines);
+  });
+
+  test("rejects the load verdict when the driver's result file is missing", async () => {
+    const res = await sustainedFinalize({ result: null });
+
+    expect(res.exitCode).toBe(1);
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("result-missing");
+    assertContractShape(res.lines);
+  });
+
+  test("rejects the load verdict when the driver's result file is unparsable", async () => {
+    const res = await sustainedFinalize({ result: "not-json-at-all\n" });
+
+    expect(res.exitCode).toBe(1);
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("result-unreadable");
+    assertContractShape(res.lines);
+  });
+
+  test("rejects the load verdict when the driver's result file carries an unexpected key", async () => {
+    const extra = JSON.parse(validLoadResult());
+    extra.extraKey = 1;
+    const res = await sustainedFinalize({ result: `${JSON.stringify(extra)}\n` });
+
+    expect(res.exitCode).toBe(1);
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("result-invalid");
+    assertContractShape(res.lines);
+  });
+
+  test("rejects the load verdict when the driver's result file reports incomplete delivery", async () => {
+    const short = JSON.parse(validLoadResult());
+    short.completed = 1199;
+    const res = await sustainedFinalize({ result: `${JSON.stringify(short)}\n` });
+
+    expect(res.exitCode).toBe(1);
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("result-incomplete");
+    assertContractShape(res.lines);
+  });
+
+  test("rejects the load verdict when the driver started before the load window", async () => {
+    const stale = JSON.parse(validLoadResult());
+    stale.startedUtc = "2026-03-01T11:39:00.000Z";
+    const res = await sustainedFinalize({ result: `${JSON.stringify(stale)}\n` });
+
+    expect(res.exitCode).toBe(1);
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("result-stale");
+    assertContractShape(res.lines);
+  });
+
+  test("rejects the load verdict when the driver's result file lacks its start time", async () => {
+    const missing = JSON.parse(validLoadResult());
+    delete missing.startedUtc;
+    const res = await sustainedFinalize({ result: `${JSON.stringify(missing)}\n` });
+
+    expect(res.exitCode).toBe(1);
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("result-invalid");
+    assertContractShape(res.lines);
+  });
+
+  test("rejects the load verdict when the record carries an unresolved spool-write flag", async () => {
+    const res = await sustainedFinalize({
+      record: sustainedRecord({ memorySpoolProblem: "write-failed" }),
+    });
+
+    const evidence = res.lines.find((l) => l.startsWith(PREFIX + "memory-evidence "));
+    expect(evidence).toContain('complete="false"');
+    expect(evidence).toContain('reason="spool-write-failed"');
+    expect(loadVerdictValue(res.lines)).toBe("REJECTED");
+    expect(loadReasonValue(res.lines)).toBe("spool-write-failed");
+    expect(res.exitCode).toBe(1);
+    assertContractShape(res.lines);
+  });
+
+  test("never prints a hostile spool line unescaped and counts it as failed", async () => {
+    const hostile =
+      JSON.stringify({
+        utc: "2026-03-01T11:41:00.000Z",
+        at: "during-load",
+        id: ID_A,
+        usageBytes: "99999999999999999999999",
+        limitBytes: null,
+        ok: true,
+        code: "::error::evil",
+      }) + "\n";
+    const res = await sustainedFinalize({ spool: completeMemorySpool() + hostile });
+
+    assertContractShape(res.lines);
+    const joined = res.lines.join("\n");
+    expect(joined).not.toContain("::error::evil");
+    const sampleLines = res.lines.filter((l) => l.startsWith(PREFIX + "memory-sample "));
+    expect(sampleLines.length).toBe(4);
+    expect(sampleLines.at(-1)).toContain('ok="false"');
+    expect(sampleLines.at(-1)).toContain('code="invalid"');
+    const summary = res.lines.find((l) => l.startsWith(PREFIX + "memory-summary "));
+    expect(summary).toContain('samples="4"');
+    expect(summary).toContain('valid="3"');
+    expect(summary).toContain('failed="1"');
+    assertContractShape(res.lines);
+  });
+
+  test("summarizes a fixed sample series with hand-computed baseline, peak, headroom, halves and trend", async () => {
+    // linear rise 100 MiB -> 120 MiB across five during-load samples 30 s
+    // apart: peak 120 MiB, halves 107492864 / 120586240, trend +10 MiB/min
+    const spool =
+      memorySampleLine("readiness", MIB(100), "2026-03-01T11:39:00.000Z") +
+      memorySampleLine("during-load", MIB(100), "2026-03-01T11:41:00.000Z") +
+      memorySampleLine("during-load", MIB(105), "2026-03-01T11:41:30.000Z") +
+      memorySampleLine("during-load", MIB(110), "2026-03-01T11:42:00.000Z") +
+      memorySampleLine("during-load", MIB(115), "2026-03-01T11:42:30.000Z") +
+      memorySampleLine("during-load", MIB(120), "2026-03-01T11:43:00.000Z") +
+      memorySampleLine("drain", MIB(120), "2026-03-01T11:45:00.000Z");
+    const res = await sustainedFinalize({ spool });
+
+    const summary = res.lines.find((l) => l.startsWith(PREFIX + "memory-summary "));
+    expect(summary).toContain(`baselineBytes="${MIB(100)}"`);
+    expect(summary).toContain(`peakBytes="${MIB(120)}"`);
+    expect(summary).toContain(`endBytes="${MIB(120)}"`);
+    expect(summary).toContain(`limitBytes="${MIB(512)}"`);
+    expect(summary).toContain('limitSource="stats"');
+    expect(summary).toContain(`headroomBytes="${MIB(512) - MIB(120)}"`);
+    expect(summary).toContain('headroomPct="76.6"');
+    expect(summary).toContain('duringLoadSamples="5"');
+    expect(summary).toContain(`firstHalfMeanBytes="${Math.round((MIB(100) + MIB(105)) / 2)}"`);
+    expect(summary).toContain(
+      `secondHalfMeanBytes="${Math.round((MIB(110) + MIB(115) + MIB(120)) / 3)}"`,
+    );
+    expect(summary).toContain('trendBytesPerMin="10485760.000"');
+    assertContractShape(res.lines);
+  });
+
+  test("reads the limit from the final inspect when it carries a positive byte value", async () => {
+    const spool = memorySampleLine("readiness", MIB(100), "2026-03-01T11:39:00.000Z");
+    const routes = [
+      { when: isPs, reply: reply(`${JSON.stringify(psRow(ID_A))}\n`) },
+      {
+        when: (args) => isInspect(args, ID_A),
+        reply: reply(inspectJson(ID_A, { HostConfig: { Memory: 536870912 } })),
+      },
+      { when: isLogs, reply: reply(sustainedLogsStdout()) },
+      { when: isReplay, reply: reply("") },
+      { when: isDown, reply: reply("") },
+    ];
+    const res = await sustainedFinalize({ spool, runnerRoutes: routes });
+
+    const summary = res.lines.find((l) => l.startsWith(PREFIX + "memory-summary "));
+    expect(summary).toContain('limitSource="inspect"');
+    expect(summary).toContain('limitBytes="536870912"');
+    assertContractShape(res.lines);
+  });
+
+  test("emits none of the memory or load lines outside the sustained mode", async () => {
+    const dir = tmpDir();
+    writeRecordFile(dir, baseRecord());
+    writeFileSync(memoryFile(dir), completeMemorySpool());
+    writeFileSync(path.join(dir, "events.ndjson"), stableSpoolEvents());
+    writeStatusFile(dir, "stopped");
+    const log = [];
+    const runner = routeRunner(log, cleanRoutes({ logsStdout: cleanLogsStdout() }));
+
+    const res = await finalize(["--mode", "matrix"], {
+      recordDir: dir,
+      runner,
+      capture: captureFake([]),
+    });
+
+    for (const marker of ["memory-sample", "memory-summary", "memory-evidence", "load-verdict"]) {
+      expect(
+        res.lines.some((l) => l.startsWith(PREFIX + marker)),
+        `no ${marker} line in matrix mode`,
+      ).toBe(false);
+    }
+    const record = JSON.parse(readFileSync(path.join(dir, "observation.json"), "utf8"));
+    expect(record.loadVerdict).toBeUndefined();
     assertContractShape(res.lines);
   });
 });

@@ -28,6 +28,14 @@
  *              env var, `COMPOSE_E2E_HELPER_FAILURES`, names the job-local
  *              spool the helpers write per failed fetch. A missing or
  *              unwritable record never masks the workload's exit.
+ *              `--deadline-ms` bounds the child (a kill records
+ *              `timeout: true`, exit -1); `--sample-every-ms` samples
+ *              memory start-to-start.
+ * - memory:    take one bounded `docker stats --no-stream` memory sample of
+ *              the recorded boot container (`--at readiness|drain`), append
+ *              it to the memory spool and print it; a failed sample is
+ *              recorded with ok=false (an unpersisted one fails the step)
+ *              so finalize fails closed on the missing phase
  * - finalize:  meant for an `if: always()` step. Streams collected evidence
  *              (final compose ps, per-container inspect facts, lifecycle
  *              events, API request logs) to stdout line by line as it is
@@ -46,7 +54,8 @@
  * the budget gate enforced; "default-budget" runs the same evidence with a
  * deliberately reduced request budget for diagnosis — every count and
  * correlation is still printed, but rejections never change the exit and a
- * diagnostic run never counts as acceptance; "finalizer-self-test" runs a
+ * diagnostic run never counts as acceptance; "sustained-load" adds the
+ * result, memory and load verdicts; "finalizer-self-test" runs a
  * built-in fixture with fixed restart evidence and never touches Docker.
  * Unknown modes are rejected without echoing the value.
  *
@@ -100,8 +109,67 @@ const RECORD_FILE_CAP_BYTES = 1024 * 1024;
 const HELPER_FAILURES_FILE = "helper-failures.ndjson";
 const HELPER_FAILURES_CAP_BYTES = 1024 * 1024;
 const HELPER_FAILURES_ENV = "COMPOSE_E2E_HELPER_FAILURES";
+const MEMORY_SPOOL_FILE = "memory.ndjson";
+const MEMORY_OVERFLOW_FILE = `${MEMORY_SPOOL_FILE}.overflow`;
+const MEMORY_WRITE_FAILED_FILE = `${MEMORY_SPOOL_FILE}.write-failed`;
+const MEMORY_SPOOL_CAP_BYTES = 256 * 1024;
+const MEMORY_STATS_DEADLINE_MS = 15000;
+const MEMORY_STATS_MAX_BYTES = 64 * 1024;
+const MEMORY_PRINT_CAP = 200;
+const MEMORY_AT_PHASES = ["readiness", "during-load", "drain"];
+// docker stats prints at most one sample per second; slower is a mistyped flag
+const MEMORY_SAMPLE_EVERY_MIN_MS = 1000;
+const MEMORY_SAMPLE_EVERY_MAX_MS = 60000;
+// the probe plus sampler are bounded to three minutes total
+const MEMORY_SAMPLING_TOTAL_CAP_MS = 180000;
+// a tick with less budget than this left is skipped outright
+const MEMORY_SAMPLE_MIN_REMAIN_MS = 1000;
+// the runner's kill/reap fallback is reserved inside the sampling budget
+const MEMORY_KILL_REAP_RESERVE_MS = 2000;
+// a hung child dies by the wrapper instead of the job timeout
+const WORKLOAD_DEADLINE_MIN_MS = 1000;
+const WORKLOAD_DEADLINE_MAX_MS = 900000;
+// the sustained driver's completion record; finalize proves the workload from it
+const LOAD_RESULT_FILE = "load-result.json";
+const LOAD_RESULT_CAP_BYTES = 4 * 1024;
+const LOAD_RESULT_COUNTERS = [
+  "offered",
+  "admitted",
+  "completed",
+  "misses",
+  "blocked",
+  "late",
+  "nonOk",
+  "transportFailures",
+  "bodyTransferFailures",
+  "bodyMismatches",
+  "deadlines",
+];
+const LOAD_RESULT_OFFERED = 1200;
+// Go's units.BytesSize suffix set (base 1024); docker stats never prints
+// decimal SI units
+const MEMORY_SIZE_MULTIPLIERS = {
+  B: 1,
+  KiB: 1024,
+  MiB: 1024 ** 2,
+  GiB: 1024 ** 3,
+  TiB: 1024 ** 4,
+  PiB: 1024 ** 5,
+  EiB: 1024 ** 6,
+  ZiB: 1024 ** 7,
+  YiB: 1024 ** 8,
+};
+const MEMORY_SIZE_PATTERN = /^(\d+)(?:\.(\d+))?(B|KiB|MiB|GiB|TiB|PiB|EiB|ZiB|YiB)$/;
+const MEMUSAGE_PATTERN = new RegExp(
+  `^(\\d+(?:\\.\\d+)?(?:${Object.keys(MEMORY_SIZE_MULTIPLIERS).join("|")})) \\/ (\\d+(?:\\.\\d+)?(?:${Object.keys(MEMORY_SIZE_MULTIPLIERS).join("|")}))$`,
+);
+// spool codes are the sampler's fixed vocabulary plus OS error codes —
+// never free text from a hostile spool
+const MEMORY_CODE_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
 const WINDOW_NAME_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 const EXPECTED_WINDOWS = ["bdd", "spec"];
+// the sustained mode proves one load window instead of the two suite windows
+const SUSTAINED_WINDOWS = ["load"];
 const BUDGET_SAMPLE_CAP = 20;
 const HELPER_CODE_PATTERN = /^[A-Z][A-Z0-9_]{0,40}$/;
 const BUDGET_PROBLEMS = {
@@ -160,16 +228,22 @@ const VERDICTS = {
   INCONCLUSIVE: "INCONCLUSIVE",
   NOT_ATTEMPTED: "NOT_ATTEMPTED",
 };
-const PHASES = ["setup", "up", "checkpoint", "workload", "finalize", "capture"];
+const PHASES = ["setup", "up", "checkpoint", "workload", "memory", "finalize", "capture"];
 const COMMON_FLAGS = { "--project": true, "--service": true, "--record": true };
 const PHASE_FLAGS = {
   setup: COMMON_FLAGS,
   up: COMMON_FLAGS,
   checkpoint: COMMON_FLAGS,
-  workload: { ...COMMON_FLAGS, "--name": true },
+  workload: { ...COMMON_FLAGS, "--name": true, "--sample-every-ms": true, "--deadline-ms": true },
+  memory: { ...COMMON_FLAGS, "--at": true },
   finalize: { ...COMMON_FLAGS, "--mode": true },
   capture: { ...COMMON_FLAGS, "--until": true },
 };
+
+/** The budget-path window list for a finalize mode; unknown modes never reach here. */
+function expectedWindowsForMode(mode) {
+  return mode === "sustained-load" ? SUSTAINED_WINDOWS : EXPECTED_WINDOWS;
+}
 
 // ---------------------------------------------------------------------------
 // output contract
@@ -864,12 +938,17 @@ export async function runPhase(phase, argv, deps = {}) {
     runner: deps.runner ?? defaultRunner,
     clock: deps.clock ?? defaultClock,
     now: deps.now ?? defaultNow,
+    // numeric clock for the sampling cadence cap, separate from the ISO `now`
+    nowMs: typeof deps.nowMs === "function" ? deps.nowMs : () => Date.now(),
+    // the spool write seam; tests inject a short-write fake
+    write: typeof deps.write === "function" ? deps.write : defaultSpoolWrite,
     capture: deps.capture ?? defaultCapture,
   };
   if (phase === "setup") return runSetup(ctx);
   if (phase === "up") return runUp(ctx);
   if (phase === "checkpoint") return runCheckpoint(ctx);
   if (phase === "workload") return runWorkload(ctx);
+  if (phase === "memory") return runMemory(ctx);
   if (phase === "capture") return runCapture(ctx);
   return runFinalize(ctx);
 }
@@ -928,25 +1007,38 @@ async function runSetup(ctx) {
     return { exitCode: 1, lines: out.lines };
   }
 
-  if (!project) {
-    out.emit("capture", `status=${q("failed")}`, `reason=${q("project-unresolved")}`);
-    return { exitCode: 0, lines: out.lines };
-  }
-
-  // clear stale capture side files from any earlier attempt in this dir —
-  // including the two append targets, so a file planted here before setup
-  // (a symlink, say, from a compromised dependency step) cannot redirect
-  // the spooler's or the helpers' later appends
+  // clear stale capture side files from any earlier attempt: a file planted
+  // here before setup (a symlink, say, from a compromised dependency step)
+  // must not redirect the later appends. Runs even for an unresolved
+  // project — stale evidence must not survive a failed-setup run.
   for (const name of [
     CAPTURE_STOP_FILE,
     CAPTURE_STATUS_FILE,
     EVENTS_OVERFLOW_FILE,
     EVENTS_FILE,
     HELPER_FAILURES_FILE,
+    MEMORY_SPOOL_FILE,
+    MEMORY_OVERFLOW_FILE,
+    MEMORY_WRITE_FAILED_FILE,
+    LOAD_RESULT_FILE,
   ]) {
     try {
       rmSync(path.join(recordDir, name));
-    } catch {}
+    } catch (err) {
+      // absence is silence; only a file that survives removal is reported
+      if (name === LOAD_RESULT_FILE && err?.code !== "ENOENT") {
+        out.emit(
+          "evidence-error",
+          `section=${q("setup")}`,
+          `code=${q("stale-result-not-removed")}`,
+        );
+      }
+    }
+  }
+
+  if (!project) {
+    out.emit("capture", `status=${q("failed")}`, `reason=${q("project-unresolved")}`);
+    return { exitCode: 0, lines: out.lines };
   }
 
   const parsedStart = Date.parse(record.observationStartUtc);
@@ -1046,6 +1138,11 @@ async function runCheckpoint(ctx) {
  * invalid window name never blocks or masks the run (usage error printed,
  * nothing recorded, child still runs with its exit propagated), and the
  * argv after `--` passes verbatim — never flag-parsed or reordered.
+ * `--deadline-ms` bounds the child; a deadline kill records `timeout: true`
+ * with exit -1. `--sample-every-ms` samples memory on a fixed cadence:
+ * samples never overlap, none starts after the child has returned,
+ * window-end prints before the sampler drains, and the wrapper returns
+ * only after an in-flight sample finishes.
  */
 async function runWorkload(ctx) {
   const { out, childArgv, recordDir, runner, now } = ctx;
@@ -1056,6 +1153,18 @@ async function runWorkload(ctx) {
   const name = typeof ctx.flags["--name"] === "string" ? ctx.flags["--name"] : "";
   const nameValid = WINDOW_NAME_PATTERN.test(name);
   if (!nameValid) out.emit("usage-error", "name-invalid");
+  const sampleEveryRaw = ctx.flags["--sample-every-ms"];
+  let sampleEveryMs = null;
+  if (sampleEveryRaw !== undefined) {
+    sampleEveryMs = parseSampleEveryMs(sampleEveryRaw);
+    if (sampleEveryMs === null) out.emit("usage-error", "sample-every-invalid");
+  }
+  const deadlineRaw = ctx.flags["--deadline-ms"];
+  let childDeadlineMs = null;
+  if (deadlineRaw !== undefined) {
+    childDeadlineMs = parseDeadlineMs(deadlineRaw);
+    if (childDeadlineMs === null) out.emit("usage-error", "deadline-invalid");
+  }
 
   const record = nameValid ? readRecord(recordDir) : null;
   let recordUsable = false;
@@ -1083,20 +1192,66 @@ async function runWorkload(ctx) {
   // child hangs until the job timeout
   out.emit("window-start", `name=${q(name)}`, `utc=${q(startUtc)}`);
 
-  const result = await runner(childArgv, {
-    deadlineMs: null,
-    inheritStdio: true,
-    env: { [HELPER_FAILURES_ENV]: path.join(recordDir, HELPER_FAILURES_FILE) },
-    forwardSignals: true,
-  });
-  const exitCode =
-    Number.isInteger(result?.code) && Math.abs(result.code) < 100000 ? result.code : -1;
+  let childReturned = false;
+  let sampling = null;
+  let wakeChild = null;
+  // the sampler reports persistence failures here; runWorkload owns the
+  // record, so a window-end write can never erase the sampler's evidence
+  const samplerState = { persistedFailure: false };
+  if (sampleEveryMs !== null) {
+    const childSettled = new Promise((resolve) => {
+      wakeChild = resolve;
+    });
+    sampling = sampleDuringLoad(ctx, {
+      everyMs: sampleEveryMs,
+      windowStartMs: ctx.nowMs(),
+      childReturned: () => childReturned,
+      childSettled,
+      state: samplerState,
+      updateRecord: false,
+    });
+  }
+
+  let result;
+  let runnerError = null;
+  try {
+    result = await runner(childArgv, {
+      deadlineMs: childDeadlineMs === null ? null : childDeadlineMs,
+      inheritStdio: true,
+      env: { [HELPER_FAILURES_ENV]: path.join(recordDir, HELPER_FAILURES_FILE) },
+      forwardSignals: true,
+    });
+  } catch (err) {
+    runnerError = err;
+  } finally {
+    childReturned = true;
+    if (wakeChild !== null) wakeChild();
+  }
+  if (runnerError !== null) {
+    // an in-flight sample still finishes before the rejection propagates;
+    // no window-end exists on a rejected child run
+    if (sampling !== null) await sampling;
+    if (record !== null && samplerState.persistedFailure) {
+      record.memorySpoolProblem = "write-failed";
+      writeRecordQuiet(recordDir, record);
+    }
+    throw runnerError;
+  }
+  // timedOut wins: a close arriving after the deadline kill is a timeout
+  // even when it exited 0
+  const timedOut = result?.timedOut === true;
+  const exitCode = timedOut
+    ? -1
+    : Number.isInteger(result?.code) && Math.abs(result.code) < 100000
+      ? result.code
+      : -1;
   const signal = typeof result?.signal === "string" ? result.signal : null;
   const endUtc = now();
   if (recordUsable && pushedWindow) {
     pushedWindow.endUtc = endUtc;
     pushedWindow.exitCode = exitCode;
     if (signal !== null) pushedWindow.signal = signal;
+    if (timedOut) pushedWindow.timeout = true;
     writeRecordQuiet(recordDir, record); // best effort; never masks the child's exit code
   }
   out.emit(
@@ -1105,7 +1260,21 @@ async function runWorkload(ctx) {
     `utc=${q(endUtc)}`,
     `exit=${q(String(exitCode))}`,
     ...(signal !== null ? [`signal=${q(signal)}`] : []),
+    ...(timedOut ? [`timeout=${q("true")}`] : []),
   );
+  // the window closes before the sampler drains: an in-flight sample still
+  // finishes (bounded by its deadline) but never delays the recorded window
+  // end. The sampler's persistence failure then lands on the record in a
+  // second write; when that write fails too, a clean child exit becomes
+  // exit 1 with record-write-failed — a nonzero exit is never masked.
+  if (sampling !== null) await sampling;
+  if (record !== null && samplerState.persistedFailure) {
+    record.memorySpoolProblem = "write-failed";
+    if (writeRecordQuiet(recordDir, record) === false && exitCode === 0) {
+      out.emit("record-write-failed", `code=${q("write-failed")}`);
+      return { exitCode: 1, lines: out.lines };
+    }
+  }
   return { exitCode, lines: out.lines };
 }
 
@@ -1234,6 +1403,514 @@ async function runCapture(ctx) {
     finish(code === 0 ? "expired" : "failed");
   });
   return { exitCode: 0, lines: out.lines };
+}
+
+// ---------------------------------------------------------------------------
+// memory sampling
+// ---------------------------------------------------------------------------
+
+function parseSampleEveryMs(raw) {
+  if (typeof raw !== "string" || !/^\d+$/.test(raw)) return null;
+  const value = Number(raw);
+  return value >= MEMORY_SAMPLE_EVERY_MIN_MS && value <= MEMORY_SAMPLE_EVERY_MAX_MS ? value : null;
+}
+
+function parseDeadlineMs(raw) {
+  if (typeof raw !== "string" || !/^\d+$/.test(raw)) return null;
+  const value = Number(raw);
+  return value >= WORKLOAD_DEADLINE_MIN_MS && value <= WORKLOAD_DEADLINE_MAX_MS ? value : null;
+}
+
+/**
+ * The during-load sampler body: start-to-start ticks from the window start;
+ * a tick due inside the previous sample is skipped. Persistence failures
+ * surface through `state`.
+ */
+async function sampleDuringLoad(
+  ctx,
+  { everyMs, windowStartMs, childReturned, childSettled, state, updateRecord = false },
+) {
+  // tick 0 fires at the window start; later ticks must come due after the
+  // previous sample ended
+  let lastSampleEndMs = windowStartMs - 1;
+  for (let tick = 0; ; tick++) {
+    const dueMs = windowStartMs + tick * everyMs;
+    if (dueMs <= lastSampleEndMs) continue;
+    let cadenceTimer = null;
+    const winner = await Promise.race([
+      new Promise((resolve) => {
+        cadenceTimer = ctx.clock.setTimeout(resolve, Math.max(0, dueMs - ctx.nowMs()));
+      }),
+      childSettled.then(() => "child"),
+    ]);
+    if (winner === "child") {
+      ctx.clock.clearTimeout(cadenceTimer);
+      return;
+    }
+    if (childReturned()) return;
+    const usableMs =
+      MEMORY_SAMPLING_TOTAL_CAP_MS - (ctx.nowMs() - windowStartMs) - MEMORY_KILL_REAP_RESERVE_MS;
+    if (usableMs < MEMORY_SAMPLE_MIN_REMAIN_MS) return;
+    const { persisted } = await takeMemorySample(
+      ctx,
+      "during-load",
+      Math.min(MEMORY_STATS_DEADLINE_MS, usableMs),
+      updateRecord,
+    );
+    if (persisted === false && state) state.persistedFailure = true;
+    lastSampleEndMs = ctx.nowMs();
+  }
+}
+
+/**
+ * Converts one docker stats size ("2.352MiB") to integer bytes, rounding
+ * half up. Go's %.4g carries at most four significant digits, and any count
+ * beyond the safe-integer range (an EiB/YiB-shaped row) is rejected rather
+ * than printed in float form.
+ */
+export function parseDockerSizeBytes(text) {
+  const match = MEMORY_SIZE_PATTERN.exec(String(text));
+  if (!match) return null;
+  const [, intDigits, fracDigits = "", suffix] = match;
+  const significant = `${intDigits}${fracDigits}`.replace(/^0+/, "").length || 1;
+  if (significant > 4) return null;
+  const denominator = 10 ** fracDigits.length;
+  const numerator =
+    (Number(intDigits) * denominator + Number(fracDigits || "0")) * MEMORY_SIZE_MULTIPLIERS[suffix];
+  const bytes = Math.floor(numerator / denominator + 0.5);
+  return Number.isSafeInteger(bytes) ? bytes : null;
+}
+
+/**
+ * Parses `docker stats --no-stream --format json` output for one container:
+ * exactly one NDJSON row whose short ID is a prefix of at least twelve
+ * characters of the requested full id, with the memory field shaped
+ * "<usage> / <limit>". Only the validated integers reach the output.
+ */
+export function parseStatsMemory(stdout, requestedId) {
+  const rows = parseJsonLines(String(stdout ?? "")).filter(
+    (row) => !Array.isArray(row) && typeof row.ID === "string" && row.ID.length >= 12,
+  );
+  const matching = rows.filter((row) => requestedId.startsWith(row.ID));
+  if (matching.length !== 1) return { ok: false, code: "id-mismatch" };
+  const raw =
+    typeof matching[0].MemUsage === "string"
+      ? matching[0].MemUsage
+      : typeof matching[0].MemoryUsage === "string"
+        ? matching[0].MemoryUsage
+        : null;
+  if (raw === null) return { ok: false, code: "unparsable" };
+  const match = MEMUSAGE_PATTERN.exec(raw);
+  if (!match) return { ok: false, code: "unparsable" };
+  const usageBytes = parseDockerSizeBytes(match[1]);
+  const limitBytes = parseDockerSizeBytes(match[2]);
+  if (usageBytes === null || limitBytes === null) return { ok: false, code: "unparsable" };
+  return { ok: true, code: null, usageBytes, limitBytes };
+}
+
+/** Creates a spool problem marker through a guarded open-create: never a
+ * write through a record-dir path, which would follow a planted symlink and
+ * truncate its target. Returns whether the marker was fully written. */
+function createMemorySpoolMarker(recordDir, name) {
+  let fd;
+  try {
+    fd = openSync(
+      path.join(recordDir, name),
+      fsConstants.O_CREAT | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+      0o600,
+    );
+  } catch {
+    return false;
+  }
+  try {
+    if (!fstatSync(fd).isFile()) return false;
+    return writeSync(fd, "") === 0;
+  } catch {
+    return false;
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {}
+  }
+}
+
+/** The default spool write; tests inject a short-write fake through ctx.write. */
+function defaultSpoolWrite(fd, line) {
+  return writeSync(fd, line);
+}
+
+/** Records a persistence failure: drop the marker; the wrapper's sampler
+ * carries the outcome in memory, the standalone memory phase reaches the
+ * disk. */
+function noteSpoolPersistFailure(recordDir, markerFile, updateRecord = true) {
+  if (createMemorySpoolMarker(recordDir, markerFile)) return;
+  if (updateRecord !== true) return;
+  const record = readRecord(recordDir);
+  if (record) {
+    record.memorySpoolProblem = "write-failed";
+    writeRecordQuiet(recordDir, record);
+  }
+}
+
+/**
+ * Appends one sample line to the memory spool: mode 0600, append-only,
+ * O_NOFOLLOW and O_NONBLOCK with a regular-file gate on the opened fd, so a
+ * planted FIFO or symlink fails the write instead of blocking the wrapper
+ * or redirecting it. A short or failed write is a persistence failure, as
+ * is the cap; the marker is dropped, else the record gets the flag.
+ */
+function appendMemorySample(recordDir, sample, write = defaultSpoolWrite, updateRecord = true) {
+  let fd;
+  try {
+    mkdirSync(recordDir, { recursive: true, mode: 0o700 });
+    fd = openSync(
+      path.join(recordDir, MEMORY_SPOOL_FILE),
+      fsConstants.O_APPEND |
+        fsConstants.O_CREAT |
+        fsConstants.O_WRONLY |
+        fsConstants.O_NOFOLLOW |
+        fsConstants.O_NONBLOCK,
+      0o600,
+    );
+    try {
+      if (!fstatSync(fd).isFile()) {
+        noteSpoolPersistFailure(recordDir, MEMORY_WRITE_FAILED_FILE, updateRecord);
+        return false;
+      }
+      const line = `${JSON.stringify(sample)}\n`;
+      const byteLength = Buffer.byteLength(line);
+      if (fstatSync(fd).size + byteLength > MEMORY_SPOOL_CAP_BYTES) {
+        noteSpoolPersistFailure(recordDir, MEMORY_OVERFLOW_FILE, updateRecord);
+        return false;
+      }
+      const written = write(fd, line);
+      if (written !== byteLength) {
+        noteSpoolPersistFailure(recordDir, MEMORY_WRITE_FAILED_FILE, updateRecord);
+        return false;
+      }
+      return true;
+    } finally {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  } catch {
+    noteSpoolPersistFailure(recordDir, MEMORY_WRITE_FAILED_FILE, updateRecord);
+    return false;
+  }
+}
+
+function emitMemorySampleLine(out, sample) {
+  if (sample.code === "no-boot-id") {
+    out.emit("memory-sample", `ok=${q("false")}`, `code=${q("no-boot-id")}`);
+    return;
+  }
+  out.emit(
+    "memory-sample",
+    // an invalid spool line prints utc="none", never a quoted null
+    `utc=${q(sample.utc ?? "none")}`,
+    `at=${q(sample.at ?? "none")}`,
+    `id=${q(sample.id ?? "none")}`,
+    `usage=${q(sample.usageBytes === null ? "none" : String(sample.usageBytes))}`,
+    `limit=${q(sample.limitBytes === null ? "none" : String(sample.limitBytes))}`,
+    `ok=${q(String(sample.ok === true))}`,
+    ...(sample.code !== null ? [`code=${q(sample.code)}`] : []),
+  );
+}
+
+/**
+ * One memory sample; never throws — every failure path produces a fixed
+ * code and the spool gets the sample either way.
+ */
+async function takeMemorySample(
+  ctx,
+  at,
+  statsDeadlineMs = MEMORY_STATS_DEADLINE_MS,
+  updateRecord = true,
+) {
+  const { out, recordDir, now } = ctx;
+  const bootId = readRecord(recordDir)?.boot?.id;
+  const id = isFullId(bootId) ? bootId : null;
+  const sample = { utc: now(), at, id, usageBytes: null, limitBytes: null, ok: false, code: null };
+  if (id === null) {
+    sample.code = "no-boot-id";
+  } else {
+    const result = await runCommand(
+      ctx,
+      ["docker", "stats", "--no-stream", "--format", "json", id],
+      { deadlineMs: statsDeadlineMs, maxBytes: MEMORY_STATS_MAX_BYTES },
+    );
+    if (!result.ok) {
+      sample.code = result.failCode ?? "command-failed";
+    } else if (result.result?.overflow === true) {
+      // a capped stats output is a failed sample, never a valid measurement
+      sample.code = "output-overflow";
+    } else {
+      const parsed = parseStatsMemory(result.result?.stdout ?? "", id);
+      if (parsed.ok) {
+        sample.ok = true;
+        sample.usageBytes = parsed.usageBytes;
+        sample.limitBytes = parsed.limitBytes;
+      } else {
+        sample.code = parsed.code;
+      }
+    }
+  }
+  const persisted = appendMemorySample(recordDir, sample, ctx.write, updateRecord);
+  emitMemorySampleLine(out, sample);
+  return { sample, persisted };
+}
+
+async function runMemory(ctx) {
+  const { out, flags, recordDir } = ctx;
+  const at = flags["--at"];
+  if (at !== "readiness" && at !== "drain") {
+    out.emit("usage-error", "at-invalid");
+    return { exitCode: 2, lines: out.lines };
+  }
+  if (!readRecord(recordDir)) {
+    out.emit("record-missing", `phase=${q("memory")}`);
+    return { exitCode: 1, lines: out.lines };
+  }
+  // an evidence failure is recorded (ok=false) and exits 0 — finalize
+  // fails closed on the missing phase; an unpersisted sample fails the
+  // step through its own exit code
+  const { sample, persisted } = await takeMemorySample(ctx, at);
+  const exitCode = sample.code === "no-boot-id" || persisted === false ? 1 : 0;
+  return { exitCode, lines: out.lines };
+}
+
+/** Field-by-field validation; an untrusted spool line never reaches the output raw. */
+function parseMemorySpoolLine(line) {
+  const invalid = (utc, at) => ({
+    utc: utc ?? null,
+    at: at ?? null,
+    id: null,
+    usageBytes: null,
+    limitBytes: null,
+    ok: false,
+    code: "invalid",
+  });
+  const obj = parseJsonObject(line);
+  if (!obj) return invalid(null, null);
+  const utc = isIsoUtc(obj.utc) ? obj.utc : null;
+  const at = MEMORY_AT_PHASES.includes(obj.at) ? obj.at : null;
+  if (utc === null || at === null) return invalid(utc, at);
+  const idOk = obj.id === null || (typeof obj.id === "string" && FULL_ID_PATTERN.test(obj.id));
+  const byteOk = (v) => v === null || (Number.isSafeInteger(v) && v >= 0);
+  const codeOk =
+    obj.code === null || (typeof obj.code === "string" && MEMORY_CODE_PATTERN.test(obj.code));
+  // an ok record always carries its usage bytes
+  const okShapeOk = typeof obj.ok === "boolean" && (obj.ok === false || obj.usageBytes !== null);
+  if (!idOk || !byteOk(obj.usageBytes) || !byteOk(obj.limitBytes)) return invalid(utc, at);
+  if (!okShapeOk || !codeOk) return invalid(utc, at);
+  return {
+    utc,
+    at,
+    id: obj.id,
+    usageBytes: obj.usageBytes,
+    limitBytes: obj.limitBytes,
+    ok: obj.ok,
+    code: obj.code,
+  };
+}
+
+function readMemorySpool(recordDir) {
+  const file = readRecordDirFile(path.join(recordDir, MEMORY_SPOOL_FILE), {
+    maxBytes: MEMORY_SPOOL_CAP_BYTES,
+  });
+  if (file.state === "absent") return { state: "absent", samples: [] };
+  if (file.state !== "ok") return { state: file.state, samples: [] };
+  const samples = [];
+  for (const line of (file.text ?? "").split("\n")) {
+    if (!line.trim()) continue;
+    samples.push(parseMemorySpoolLine(line));
+  }
+  return { state: "ok", samples };
+}
+
+/**
+ * Reads the sustained driver's completion record with the same record-dir
+ * hygiene; the state names the fail-closed reason and a `startedUtc`
+ * outside the load window is stale.
+ */
+function readLoadResult(recordDir, windowRange) {
+  const kind = recordFileKind(recordDir, LOAD_RESULT_FILE);
+  if (kind === "absent") return { state: "absent", pass: false, stale: false };
+  if (kind !== "regular") return { state: "unreadable", pass: false, stale: false };
+  const file = readRecordDirFile(path.join(recordDir, LOAD_RESULT_FILE), {
+    maxBytes: LOAD_RESULT_CAP_BYTES,
+  });
+  if (file.state !== "ok") return { state: "unreadable", pass: false, stale: false };
+  const obj = parseJsonObject(file.text ?? "");
+  if (!obj) return { state: "unparsable", pass: false, stale: false };
+  const keys = Object.keys(obj).sort();
+  const expected = ["schema", "verdict", "startedUtc", ...LOAD_RESULT_COUNTERS].sort();
+  if (keys.length !== expected.length || keys.join(",") !== expected.join(",")) {
+    return { state: "invalid", pass: false, stale: false };
+  }
+  if (obj.schema !== 1 || (obj.verdict !== "PASS" && obj.verdict !== "FAIL")) {
+    return { state: "invalid", pass: false, stale: false };
+  }
+  if (!isIsoUtc(obj.startedUtc)) return { state: "invalid", pass: false, stale: false };
+  for (const key of LOAD_RESULT_COUNTERS) {
+    if (!Number.isSafeInteger(obj[key]) || obj[key] < 0) {
+      return { state: "invalid", pass: false, stale: false };
+    }
+  }
+  const completed =
+    obj.verdict === "PASS" &&
+    obj.offered === LOAD_RESULT_OFFERED &&
+    obj.admitted === LOAD_RESULT_OFFERED &&
+    obj.completed === LOAD_RESULT_OFFERED &&
+    LOAD_RESULT_COUNTERS.filter(
+      (key) => key !== "offered" && key !== "admitted" && key !== "completed",
+    ).every((key) => obj[key] === 0);
+  let stale = true;
+  if (windowRange !== null) {
+    const startMs = Date.parse(windowRange.startUtc);
+    const endMs = Date.parse(windowRange.endUtc);
+    const startedMs = Date.parse(obj.startedUtc);
+    if (startedMs >= startMs && startedMs <= endMs) stale = false;
+  }
+  return { state: "ok", pass: completed, stale };
+}
+
+/** The last byte value in spool order, or null when the list carries none. */
+function lastBytes(list) {
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].usageBytes !== null) return list[i].usageBytes;
+  }
+  return null;
+}
+
+/**
+ * Emits the sustained-load memory evidence: bounded memory-sample lines, a
+ * threshold-free summary, and the completeness line the load verdict reads.
+ * Returns the missing phases and spool-problem flags.
+ */
+function emitMemorySection(out, recordDir, bootInspect, bootId, record) {
+  const overflow = recordFileKind(recordDir, MEMORY_OVERFLOW_FILE) !== "absent";
+  const writeFailed =
+    recordFileKind(recordDir, MEMORY_WRITE_FAILED_FILE) !== "absent" ||
+    record?.memorySpoolProblem === "write-failed";
+  const spool = readMemorySpool(recordDir);
+  const unreadable = spool.state !== "ok" && spool.state !== "absent";
+  const evidence = spool.samples.map((s) => {
+    const corrupt = s.code === "invalid" || (bootId !== null && s.id !== bootId);
+    // a corrupt line prints and counts as the fixed invalid shape; an
+    // ok:false line with a real code stays a failed measurement
+    return corrupt
+      ? { ...s, id: null, usageBytes: null, limitBytes: null, ok: false, code: "invalid" }
+      : { ...s, validEvidence: s.ok === true };
+  });
+  const invalid = spool.samples.some(
+    (s) => s.code === "invalid" || (bootId !== null && s.id !== bootId),
+  );
+  for (const sample of evidence.slice(0, MEMORY_PRINT_CAP)) emitMemorySampleLine(out, sample);
+  if (evidence.length > MEMORY_PRINT_CAP) {
+    out.emit("memory-sample-omitted", `count=${q(String(evidence.length - MEMORY_PRINT_CAP))}`);
+  }
+  const valid = evidence.filter((s) => s.validEvidence === true);
+  const readiness = valid.filter((s) => s.at === "readiness");
+  const drain = valid.filter((s) => s.at === "drain");
+  const during = valid.filter((s) => s.at === "during-load");
+  const baselineBytes = lastBytes(readiness);
+  const endBytes = lastBytes(drain);
+  let peakBytes = null;
+  for (const s of valid) {
+    if (s.usageBytes !== null && (peakBytes === null || s.usageBytes > peakBytes)) {
+      peakBytes = s.usageBytes;
+    }
+  }
+  // the limit comes from the freshest inspect, else the samples, else unknown
+  const inspectMemory = bootInspect?.HostConfig?.Memory;
+  const inspectLimit = Number.isInteger(inspectMemory) && inspectMemory > 0 ? inspectMemory : null;
+  let limitBytes = inspectLimit;
+  let limitSource = "inspect";
+  if (limitBytes === null) {
+    for (let i = valid.length - 1; i >= 0; i--) {
+      if (valid[i].limitBytes !== null) {
+        limitBytes = valid[i].limitBytes;
+        limitSource = "stats";
+        break;
+      }
+    }
+  }
+  if (limitBytes === null) limitSource = "none";
+  const headroomBytes = limitBytes !== null && peakBytes !== null ? limitBytes - peakBytes : null;
+  const headroomPct =
+    headroomBytes !== null && limitBytes > 0
+      ? ((headroomBytes / limitBytes) * 100).toFixed(1)
+      : null;
+
+  const ordered = [...during].sort((a, b) => Date.parse(a.utc) - Date.parse(b.utc));
+  const half = Math.floor(ordered.length / 2);
+  const meanOf = (list) => {
+    const usable = list.filter((s) => s.usageBytes !== null);
+    if (usable.length === 0) return null;
+    const sum = usable.reduce((acc, s) => acc + s.usageBytes, 0);
+    return Math.floor(sum / usable.length + 0.5);
+  };
+  const firstHalfMeanBytes = meanOf(ordered.slice(0, half));
+  const secondHalfMeanBytes = meanOf(ordered.slice(half));
+  const trendPoints = ordered.filter((s) => s.usageBytes !== null);
+  let trendBytesPerMin = null;
+  if (trendPoints.length >= 2) {
+    const points = trendPoints.map((s) => ({ t: Date.parse(s.utc), u: s.usageBytes }));
+    const meanT = points.reduce((acc, p) => acc + p.t, 0) / points.length;
+    const meanU = points.reduce((acc, p) => acc + p.u, 0) / points.length;
+    let covariance = 0;
+    let variance = 0;
+    for (const p of points) {
+      covariance += (p.t - meanT) * (p.u - meanU);
+      variance += (p.t - meanT) ** 2;
+    }
+    if (variance > 0) trendBytesPerMin = ((covariance / variance) * 60000).toFixed(3);
+  }
+
+  const fmtBytes = (v) => (v === null ? "none" : String(v));
+  out.emit(
+    "memory-summary",
+    `samples=${q(String(spool.samples.length))}`,
+    `valid=${q(String(valid.length))}`,
+    `failed=${q(String(spool.samples.length - valid.length))}`,
+    `baselineBytes=${q(fmtBytes(baselineBytes))}`,
+    `peakBytes=${q(fmtBytes(peakBytes))}`,
+    `endBytes=${q(fmtBytes(endBytes))}`,
+    `limitBytes=${q(fmtBytes(limitBytes))}`,
+    `limitSource=${q(limitSource)}`,
+    `headroomBytes=${q(fmtBytes(headroomBytes))}`,
+    `headroomPct=${q(headroomPct ?? "none")}`,
+    `duringLoadSamples=${q(String(during.length))}`,
+    `firstHalfMeanBytes=${q(fmtBytes(firstHalfMeanBytes))}`,
+    `secondHalfMeanBytes=${q(fmtBytes(secondHalfMeanBytes))}`,
+    `trendBytesPerMin=${q(trendBytesPerMin ?? "none")}`,
+  );
+  const missing = MEMORY_AT_PHASES.filter((at) => !valid.some((s) => s.at === at));
+  // complete means every phase sampled AND no spool problem
+  const problems = {
+    unreadable,
+    overflow,
+    writeFailed,
+    invalid,
+  };
+  const firstProblem = unreadable
+    ? "spool-unreadable"
+    : overflow
+      ? "spool-overflow"
+      : writeFailed
+        ? "spool-write-failed"
+        : invalid
+          ? "spool-invalid"
+          : null;
+  out.emit(
+    "memory-evidence",
+    `complete=${q(String(missing.length === 0 && firstProblem === null))}`,
+    `missing=${q(missing.join(","))}`,
+    ...(firstProblem !== null ? [`reason=${q(firstProblem)}`] : []),
+  );
+  return { missing, problems };
 }
 
 // ---------------------------------------------------------------------------
@@ -1536,6 +2213,9 @@ export function scanLogText(text, { windowRanges = [], interestingReqIds = new S
     completion429Sample: [],
     rejectionSample: [],
     join: new Map(),
+    // reqId -> { method, url } of seen incoming records, bounded like the
+    // histograms; past the cap a reqId joins to nothing rather than a guess
+    incomingRequests: new Map(),
   };
   const windowMs = windowRanges.map((w) => ({
     name: w.name,
@@ -1572,6 +2252,13 @@ export function scanLogText(text, { windowRanges = [], interestingReqIds = new S
     const msg = entry.msg === null ? null : entry.msg.trim();
     if (msg === "incoming request" && entry.reqId !== null) {
       scan.incoming++;
+      if (
+        !scan.incomingRequests.has(entry.reqId) &&
+        scan.incomingRequests.size < HISTOGRAM_KEY_CAP
+      ) {
+        // entry.method/url are already validated (SAFE_METHODS, urlPathOnly)
+        scan.incomingRequests.set(entry.reqId, { method: entry.method, url: entry.url });
+      }
       // Per-window traffic note: the Compose healthchecks hit /health every
       // 5 s, so `incoming >= 1` inside a recorded window proves the API log
       // covered that window — it is not proof of suite traffic by itself.
@@ -1871,6 +2558,7 @@ function parseRecordWindows(record) {
         endUtc: isIsoUtc(w.endUtc) ? w.endUtc : null,
         exitCode: Number.isInteger(w.exitCode) ? w.exitCode : null,
         signal: typeof w.signal === "string" && w.signal.length <= 32 ? w.signal : null,
+        timeout: w.timeout === true,
       });
     } else {
       invalid++;
@@ -1883,11 +2571,11 @@ function parseRecordWindows(record) {
  * The single valid window per expected suite name: at most one range each,
  * start strictly before end. A duplicated or inverted record entry never
  * participates, so per-line traffic attribution stays bounded by the
- * expected suites no matter what the record holds.
+ * expected windows of the finalize mode no matter what the record holds.
  */
-function validExpectedWindowRanges(windows) {
+function validExpectedWindowRanges(windows, expectedWindows) {
   const ranges = [];
-  for (const name of EXPECTED_WINDOWS) {
+  for (const name of expectedWindows) {
     const window = windows.find(
       (candidate) =>
         candidate.name === name &&
@@ -1916,6 +2604,7 @@ function emitBudgetSection(
   }
 
   const { windows, invalid: invalidWindowNames } = parseRecordWindows(record);
+  const expectedWindows = expectedWindowsForMode(mode);
   if (invalidWindowNames > 0) {
     out.emit("budget-window-invalid", `count=${q(String(invalidWindowNames))}`);
   }
@@ -1945,7 +2634,7 @@ function emitBudgetSection(
     record.bootExitCode !== 0;
   const coverage = [];
   let duplicateCount = 0;
-  for (const [index, name] of EXPECTED_WINDOWS.entries()) {
+  for (const [index, name] of expectedWindows.entries()) {
     const entries = windows.filter((w) => w.name === name);
     // exactly one valid window per expected suite: a second record entry is
     // a duplicate (tampered or buggy record), and dates that do not order
@@ -1977,8 +2666,8 @@ function emitBudgetSection(
       coverage.some((c) => c.status !== "complete") ||
       windows.some(
         (w) =>
-          EXPECTED_WINDOWS.indexOf(w.name) !== -1 &&
-          EXPECTED_WINDOWS.indexOf(w.name) < index &&
+          expectedWindows.indexOf(w.name) !== -1 &&
+          expectedWindows.indexOf(w.name) < index &&
           w.exitCode !== null &&
           w.exitCode !== 0,
       );
@@ -1997,7 +2686,7 @@ function emitBudgetSection(
     "budget-coverage",
     `observationStart=${q(observationStartUtc || "none")}`,
     `workloadCutoff=${q(workloadCutoffUtc || "none")}`,
-    `expected=${q(EXPECTED_WINDOWS.join(","))}`,
+    `expected=${q(expectedWindows.join(","))}`,
     `status=${q(coverageStatus)}`,
     ...(coverageProblem
       ? [`reason=${q(`window-${coverageProblem.name}-${coverageProblem.status}`)}`]
@@ -2005,7 +2694,7 @@ function emitBudgetSection(
   );
 
   const scan = evidence.logScan;
-  for (const name of EXPECTED_WINDOWS) {
+  for (const name of expectedWindows) {
     out.emit(
       "budget-traffic",
       `name=${q(name)}`,
@@ -2049,10 +2738,18 @@ function emitBudgetSection(
   );
 
   for (const entry of scan?.completion429Sample ?? []) {
-    out.emit("budget-record", `source=${q("completion")}`, ...budgetRecordFields(entry));
+    out.emit(
+      "budget-record",
+      `source=${q("completion")}`,
+      ...budgetRecordFields(entry, scan?.incomingRequests),
+    );
   }
   for (const entry of scan?.rejectionSample ?? []) {
-    out.emit("budget-record", `source=${q("rejection")}`, ...budgetRecordFields(entry));
+    out.emit(
+      "budget-record",
+      `source=${q("rejection")}`,
+      ...budgetRecordFields(entry, scan?.incomingRequests),
+    );
   }
 
   // bounded samples: past the cap the failures are counted, not printed
@@ -2128,7 +2825,7 @@ function emitBudgetSection(
   }
 
   if (coverageStatus === "complete") {
-    for (const name of EXPECTED_WINDOWS) {
+    for (const name of expectedWindows) {
       if ((scan?.traffic.get(name) ?? 0) < 1) {
         problems.push(BUDGET_PROBLEMS.NO_TRAFFIC);
         break;
@@ -2140,21 +2837,22 @@ function emitBudgetSection(
   if (helper429s.length > 0) problems.push(BUDGET_PROBLEMS.HELPER_429);
   if (problems.length === 0) {
     out.emit("budget-verdict", "PASS");
-    return { verdict: "PASS", reason: null };
+    return { verdict: "PASS", reason: null, coverageStatus };
   }
   out.emit("budget-verdict", "REJECTED", `reason=${q(problems[0])}`);
-  return { verdict: "REJECTED", reason: problems[0] };
+  return { verdict: "REJECTED", reason: problems[0], coverageStatus };
 }
 
-function budgetRecordFields(entry) {
-  // a rejection record carries its status on the serialized err, a
-  // completion record on res — print whichever the source supplied
+function budgetRecordFields(entry, incomingRequests) {
+  // method/url join from the same-reqId incoming record; a missing join
+  // prints none, never a wrong join
   const statusCode = entry.statusCode !== null ? entry.statusCode : entry.errStatusCode;
+  const incoming = entry.reqId !== null ? incomingRequests?.get(entry.reqId) : undefined;
   return [
     `reqId=${q(entry.reqId ?? "none")}`,
     `time=${q(entry.time ?? "none")}`,
-    `method=${q(entry.method ?? "none")}`,
-    `url=${q(entry.url ?? "none")}`,
+    `method=${q(incoming?.method ?? "none")}`,
+    `url=${q(incoming?.url ?? "none")}`,
     `statusCode=${q(statusCode === null ? "none" : String(statusCode))}`,
     `msg=${q(entry.msg ?? "none")}`,
   ];
@@ -2220,7 +2918,8 @@ async function runFinalize(ctx) {
     mode !== "" &&
     mode !== "matrix" &&
     mode !== "default-budget" &&
-    mode !== "finalizer-self-test"
+    mode !== "finalizer-self-test" &&
+    mode !== "sustained-load"
   ) {
     out.emit("usage-error", "unknown-mode");
     // a boot may already be running: tear the stack down before the
@@ -2272,7 +2971,10 @@ async function runFinalize(ctx) {
   const interestingReqIds = new Set(
     helperReport.failures.filter((f) => f.requestId !== null).map((f) => f.requestId),
   );
-  const windowRanges = validExpectedWindowRanges(parseRecordWindows(record).windows);
+  const windowRanges = validExpectedWindowRanges(
+    parseRecordWindows(record).windows,
+    expectedWindowsForMode(mode),
+  );
 
   const evidence = {
     psRows: null,
@@ -2292,6 +2994,7 @@ async function runFinalize(ctx) {
   let analysis;
   let abnormal;
   let budget = null;
+  let loadVerdict = null;
   let cleanupStatus = "failed";
   let cleanupDetail = "";
 
@@ -2565,6 +3268,67 @@ async function runFinalize(ctx) {
       observationStartUtc,
       workloadCutoffUtc,
     });
+
+    // sustained-load only; these lines sit between budget and stability
+    if (mode === "sustained-load") {
+      const bootInspect = record?.boot?.id ? (evidence.inspects.get(record.boot.id) ?? null) : null;
+      const bootId = isFullId(record?.boot?.id) ? record.boot.id : null;
+      const memory = emitMemorySection(out, recordDir, bootInspect, bootId, record);
+      const loadWindow = parseRecordWindows(record).windows.find(
+        (w) => w.name === "load" && w.startUtc !== null && w.endUtc !== null,
+      );
+      const loadResult = readLoadResult(
+        recordDir,
+        loadWindow ? { startUtc: loadWindow.startUtc, endUtc: loadWindow.endUtc } : null,
+      );
+      const loadWindows = parseRecordWindows(record).windows.filter((w) => w.name === "load");
+      // the load verdict reads the first failing fact in a fixed order —
+      // window coverage, the load exit (a wrapper deadline kill is a
+      // confirmed nonzero; a missing exit or an external signal is
+      // unconfirmed), the driver's completion record and provenance,
+      // stability, budget, a spool problem, then missing phases
+      let loadReason = null;
+      if (budget.coverageStatus !== undefined && budget.coverageStatus !== "complete") {
+        loadReason = `window-load-${budget.coverageStatus}`;
+      } else if (loadWindows.some((w) => w.timeout === true)) {
+        loadReason = "load-exit-nonzero";
+      } else if (loadWindows.some((w) => w.signal !== null || w.exitCode === null)) {
+        loadReason = "load-exit-unconfirmed";
+      } else if (loadWindows.some((w) => Number.isInteger(w.exitCode) && w.exitCode !== 0)) {
+        loadReason = "load-exit-nonzero";
+      } else if (loadResult.state === "absent") {
+        loadReason = "result-missing";
+      } else if (loadResult.state === "unreadable" || loadResult.state === "unparsable") {
+        loadReason = "result-unreadable";
+      } else if (loadResult.state === "invalid") {
+        loadReason = "result-invalid";
+      } else if (loadResult.pass !== true) {
+        loadReason = "result-incomplete";
+      } else if (loadResult.stale) {
+        loadReason = "result-stale";
+      } else if (analysis.verdict !== VERDICTS.PASS) {
+        loadReason = `stability-${analysis.verdict}`;
+      } else if (budget.verdict !== "PASS") {
+        loadReason = `budget-${budget.verdict}`;
+      } else if (memory.problems.unreadable) {
+        loadReason = "spool-unreadable";
+      } else if (memory.problems.overflow) {
+        loadReason = "spool-overflow";
+      } else if (memory.problems.writeFailed) {
+        loadReason = "spool-write-failed";
+      } else if (memory.problems.invalid) {
+        loadReason = "spool-invalid";
+      } else if (memory.missing.length > 0) {
+        loadReason = `memory-${memory.missing[0]}-missing`;
+      }
+      loadVerdict = loadReason === null ? "PASS" : "REJECTED";
+      out.emit(
+        "load-verdict",
+        loadVerdict,
+        ...(loadReason !== null ? [`reason=${q(loadReason)}`] : []),
+      );
+    }
+
     for (const trigger of analysis.unstableTriggers) {
       out.emit("restart-evidence", `kind=${q(trigger.kind)}`, ...trigger.detailParts);
     }
@@ -2584,6 +3348,7 @@ async function runFinalize(ctx) {
       record.verdict = analysis.verdict;
       record.abnormalFinalState = abnormal.state === "unknown" ? null : abnormal.state === true;
       record.budgetVerdict = budget.verdict;
+      if (loadVerdict !== null) record.loadVerdict = loadVerdict;
       writeRecordQuiet(recordDir, record);
     }
   } catch (err) {
@@ -2621,7 +3386,9 @@ async function runFinalize(ctx) {
     (budget.verdict === "PASS" ||
       budget.verdict === "REPORTED" ||
       budget.verdict === "not-applicable");
-  const exitCode = passable && !separateFailure && budgetOk ? 0 : 1;
+  // a non-PASS load verdict fails the sustained probe; other modes: no-op
+  const loadOk = mode !== "sustained-load" || loadVerdict === "PASS";
+  const exitCode = passable && !separateFailure && budgetOk && loadOk ? 0 : 1;
   return { exitCode, lines: out.lines };
 }
 
