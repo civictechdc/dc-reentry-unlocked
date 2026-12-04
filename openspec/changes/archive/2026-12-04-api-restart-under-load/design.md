@@ -314,7 +314,7 @@ not a digest pin for the deployment lane. Document whether the measured
 starting posture (512 MiB, one CPU, Node 22 with no explicit heap flag,
 `init: true`, `unless-stopped`, existing `/health` policy) survived unchanged
 or what replaced it. Never inherit the CI budget as a deployment default.
-[Sibling design D19](../deployment-internal-lane/design.md#decisions)
+[Sibling design D19](../../deployment-internal-lane/design.md#decisions)
 requires both prerequisites to land and human confirmation before lane
 implementation or first deploy; it inherits the landed Compose and image
 baseline and rejects retries as a stopgap. An expiring job log alone or
