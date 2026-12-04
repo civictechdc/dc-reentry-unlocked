@@ -297,6 +297,12 @@ baseline if it changes. No higher ceiling, heap flag, weaker healthcheck
 or disabled restart policy as an unmeasured workaround. Helper retries
 are forbidden unconditionally (user decision, 2026-11-26).
 
+**User decision, 2026-12-04:** the sustained run left the tested posture
+intact — zero restarts, no OOM kill, 1,200 clean body reads and 83.5%
+sampled memory headroom — so the posture is retained unchanged (512 MiB,
+one CPU, the Node 22 image without a heap flag, `init: true`,
+`unless-stopped`, the existing `/health` policy); no correction follows.
+
 At closeout, record the landed commit, measured image identity and Node
 version, startup/serving path, effective memory/CPU ceilings, heap
 settings, init/restart/healthcheck posture, and default versus CI-only

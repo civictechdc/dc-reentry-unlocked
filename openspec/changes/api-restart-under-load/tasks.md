@@ -135,7 +135,7 @@ block handover until restored; retries are not an interim fix.
   records complete window boundaries and traffic, zero server rate-limit
   rejections and helper 429s, zero restarts and no OOM kill. Confirm
   Full's regular production probe and sibling jobs still run.
-- [ ] 3.4 Human-gated: Dispatch once with
+- [x] 3.4 Human-gated: Dispatch once with
   `gh workflow run full.yml --ref <implementation-branch> -f compose-mode=sustained-load` for the
   measured baseline. Read the dedicated job log via
   `gh run view --job <id> --log`. Pass only if all 1,200 body reads
@@ -146,7 +146,7 @@ block handover until restored; retries are not an interim fix.
   acceptance; this run is separate, required sustained-load evidence.
   If evidence is missing or outcomes mismatch, stop for human review
   before widening; local profiling requires explicit approval.
-- [ ] 3.5 Human-gated: Decide from the collected evidence whether to
+- [x] 3.5 Human-gated: Decide from the collected evidence whether to
   retain the tested posture (D8). If a restart is confirmed, approve
   only a specific, evidence-backed correction and its regression check
   before implementation in a separate reviewed slice. Pass the changed
