@@ -320,6 +320,19 @@ implementation or first deploy; it inherits the landed Compose and image
 baseline and rejects retries as a stopgap. An expiring job log alone or
 today's pre-investigation settings are not a handover.
 
+**Handover check, 2026-12-04 (user verdict: PASS):** the serving-baseline
+section of `docs/runbook.md` was compared with the landed `compose.yaml`,
+both Dockerfiles, the API rate-limit default and the three reviewed job
+logs (144805329565, 144805393704, 144792874169). The recorded posture
+matches the accepted matrix and sustained evidence. Handover revision:
+`4ce642d`, the reviewed head of the pull request that carries the
+baseline. It lands when that pull request merges, not before. The lane
+stays blocked under D19: no implementation and no first deploy until
+that pull request and `static-asset-headers` have both landed and the
+maintainer explicitly authorizes proceeding. Inherit the landed Compose
+and image posture, not pre-investigation settings, the CI-only budget or
+retries.
+
 **D9 — Review CI execution as a security-sensitive boundary.** Keep the
 existing PR event and hosted runner boundary. No elevated token scopes,
 secrets, new actions/dependencies, external target, or workflow-provided

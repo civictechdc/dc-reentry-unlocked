@@ -176,7 +176,7 @@ rollback invalidates acceptance.
   evidence and limits. Verify: `pnpm lint` and `pnpm format:check`; check
   settings against `compose.yaml` and the landed Dockerfile, and
   distinguish the tested image identity from a deployment digest pin.
-- [ ] 4.2 Human-gated: Compare the runbook with the landed files and
+- [x] 4.2 Human-gated: Compare the runbook with the landed files and
   reviewed CI job logs. Pass only if the recorded posture matches
   accepted matrix and sustained evidence and this prerequisite has
   landed. Record the handover revision and whether the lane is still
