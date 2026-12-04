@@ -168,7 +168,7 @@ rollback invalidates acceptance.
 
 ## 4. Record and hand over
 
-- [ ] 4.1 Record the verified serving baseline in `docs/runbook.md` (D8):
+- [x] 4.1 Record the verified serving baseline in `docs/runbook.md` (D8):
   use the default-branch evidence from 3.6 and the reviewed PR matrix.
   tested commit and image identity, Node version, startup and serving
   path, CPU/memory and heap posture, init/restart/healthcheck settings,
