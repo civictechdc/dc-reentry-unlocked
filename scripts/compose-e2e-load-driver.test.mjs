@@ -1354,3 +1354,45 @@ describe("cli", () => {
     expect(lines).toEqual([`${PREFIX}usage-error`]);
   });
 });
+
+describe("default wiring", () => {
+  test("starts under the default monotonic clock", async () => {
+    const lines = [];
+    const options = [];
+    const request = (opts) => {
+      options.push(opts);
+      const req = {
+        on() {
+          return req;
+        },
+        end() {},
+        destroy() {},
+      };
+      return req;
+    };
+
+    // the default now must run before anything else is wired: a detached
+    // performance.now rejects the whole run before the first line
+    const pending = runLoadDriver({
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+      request,
+      sink: (line) => lines.push(line),
+    });
+    pending.catch(() => {});
+    await pumpMicrotasks();
+
+    expect(lines[0]).toBe(`${PREFIX}start`);
+    expect(options).toHaveLength(1);
+    expect(options[0]).toEqual(
+      expect.objectContaining({
+        hostname: "127.0.0.1",
+        port: 3000,
+        path: "/units",
+        method: "GET",
+      }),
+    );
+    expect(options[0].agent.options.keepAlive).toBe(true);
+    expect(options[0].agent.options.maxSockets).toBe(4);
+  });
+});

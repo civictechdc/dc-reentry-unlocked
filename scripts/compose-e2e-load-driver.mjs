@@ -186,7 +186,7 @@ function deferred() {
  * `performance.now`, real timers and stdout. Returns `{ exitCode, lines }`.
  */
 export async function runLoadDriver(deps = {}) {
-  const now = deps.now ?? performance.now;
+  const now = deps.now ?? (() => performance.now());
   const utcNow = deps.utcNow ?? (() => new Date().toISOString());
   const setTimeoutFn = deps.setTimeout ?? ((fn, delay) => globalThis.setTimeout(fn, delay));
   const clearTimeoutFn = deps.clearTimeout ?? ((id) => globalThis.clearTimeout(id));
