@@ -9,9 +9,11 @@ the generated entry (`apps/web/Dockerfile:35–44`). See the
 
 ## Goals / Non-Goals
 
-**Goals:** One plain JavaScript entry of roughly 25–40 lines, zero new
-dependencies, and one production serving path shared by the image and standalone
-browser probe.
+**Goals:** One plain JavaScript entry of roughly 100 lines, about 75 of them
+code (revised 2026-12-08 after implementation review; the original 25–40
+estimate predates the keep-alive reap, strict environment parsing, and loud
+startup failures the reviews required), zero new dependencies, and one production
+serving path shared by the image and standalone browser probe.
 
 **Non-Goals:** A general replacement for the adapter CLI, changes to response
 routing, caching, MIME selection, or CSP generation, and any change to the dev
